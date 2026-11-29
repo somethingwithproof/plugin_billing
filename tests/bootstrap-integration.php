@@ -36,6 +36,33 @@ register_shutdown_function(static function () use (&$bootstrapCompleted): void {
 	}
 });
 
+// PHPUnit loads bootstrap scripts inside a method scope; declare Cacti core globals
+// beforehand so include/global.php, global_arrays.php, global_languages.php, and
+// global_settings.php populate $GLOBALS cleanly.
+global $config, $cnn_id, $db_conn, $local_db_cnn_id, $remote_db_cnn_id,
+	$database_type, $database_default, $database_hostname, $database_username, $database_password,
+	$database_port, $database_retries, $database_ssl, $database_ssl_key, $database_ssl_cert,
+	$database_ssl_ca, $database_ssl_capath, $database_ssl_verify_server_cert, $database_persist,
+	$database_sessions, $database_log, $database_total_queries, $database_last_error, $database_details,
+	$rdatabase_default, $rdatabase_hostname, $rdatabase_password,
+	$cacti_locale, $cacti_country, $cacti_textdomains, $cacti_version_codes, $lang2locale,
+	$i18n, $i18n_modes, $i18n_supported_languages, $i18n_date_placeholders,
+	$plugins, $plugins_integrated, $plugin_hooks, $menu, $tabs, $settings, $settings_user,
+	$user_auth_realm_filenames, $user_auth_realms, $messages, $colors, $navigation,
+	$poller_intervals, $poller_options, $poller_sync_intervals, $cron_intervals,
+	$logfile_actions, $logfile_expansion, $logfile_options, $logfile_validation, $logfile_verbosity,
+	$logrotate_frequency, $log_tail_lines, $themes, $auth_methods, $availability_options,
+	$ping_methods, $reindex_types, $snmp_versions, $snmp_auth_protocols, $snmp_priv_protocols,
+	$snmp_security_levels, $rrdtool_versions, $rrdcheck_intervals, $timespans, $daily_timespans,
+	$weekly_timespans, $monthly_timespans, $yearly_timespans, $datechar, $dateformats,
+	$graph_views, $graph_timespans, $graph_timeshifts, $graph_weekdays, $graphs_per_page,
+	$graph_color_alpha, $item_rows, $image_types, $attach_types, $attachment_sizes,
+	$automation_log_levels, $boost_max_memory, $boost_max_rows_per_select, $boost_max_runtime,
+	$boost_refresh_interval, $dsstats_hourly_avg, $dsstats_max_memory, $dsstats_refresh_interval,
+	$page_refresh_interval, $realtime_refresh, $realtime_window, $copyrights,
+	$path2calendar, $path2colorpicker, $path2ms, $path2msfilter, $path2timepicker,
+	$called_by_script_server, $no_http_headers, $is_request_ajax;
+
 $called_by_script_server = true;
 
 require_once $cactiRoot . '/include/cli_check.php';

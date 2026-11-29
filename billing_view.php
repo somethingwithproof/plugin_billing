@@ -45,7 +45,8 @@ foreach ($billing_repo->listContracts(null, 'active') as $contract) {
 	}
 
 	$samples             = $billing_repo->fetchSamplesByCircuit($ids, $billing_start, $billing_end);
-	$billing_forecasts[] = $billing_forecaster->forecast($contract, $samples, $billing_start, $billing_end, $billing_now);
+	$windows             = \Somethingwithproof\Billing\Rating\BurstForecaster::buildCircuitWindows($circuits);
+	$billing_forecasts[] = $billing_forecaster->forecast($contract, $samples, $billing_start, $billing_end, $billing_now, array(), \Somethingwithproof\Billing\Rating\PercentileCalculator::STEP_SECONDS, $windows);
 }
 
 top_header();

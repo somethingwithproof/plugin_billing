@@ -180,8 +180,9 @@ final class McpAbilities {
 				$contractId = is_numeric($contract['id'] ?? null) ? (int) $contract['id'] : 0;
 				$circuits   = $repo->listCircuitsForContract($contractId);
 				$circuitIds = array_map(static fn (array $c): int => is_numeric($c['id'] ?? null) ? (int) $c['id'] : 0, $circuits);
+				$windows    = BurstForecaster::buildCircuitWindows($circuits);
 				$samples    = $repo->fetchSamplesByCircuit($circuitIds, $start, $end);
-				$forecast   = $forecasterFactory()->forecast($contract, $samples, $start, $end, $asOf);
+				$forecast   = $forecasterFactory()->forecast($contract, $samples, $start, $end, $asOf, [], \Somethingwithproof\Billing\Rating\PercentileCalculator::STEP_SECONDS, $windows);
 
 				return array_merge(['found' => true], $forecast);
 			},

@@ -187,8 +187,9 @@ final class CliRunner {
 		$contractId = is_numeric($contract['id'] ?? null) ? (int) $contract['id'] : 0;
 		$circuits   = $this->repository->listCircuitsForContract($contractId);
 		$circuitIds = array_map(static fn (array $c): int => is_numeric($c['id'] ?? null) ? (int) $c['id'] : 0, $circuits);
+		$windows    = BurstForecaster::buildCircuitWindows($circuits);
 		$samples    = $this->repository->fetchSamplesByCircuit($circuitIds, $start, $end);
-		$forecast   = $this->forecaster->forecast($contract, $samples, $start, $end, $asOf);
+		$forecast   = $this->forecaster->forecast($contract, $samples, $start, $end, $asOf, [], \Somethingwithproof\Billing\Rating\PercentileCalculator::STEP_SECONDS, $windows);
 
 		return $this->emit($forecast, $format);
 	}

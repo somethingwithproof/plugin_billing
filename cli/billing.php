@@ -50,11 +50,10 @@ if (is_string($origCwd) && $origCwd !== '') {
 		} elseif ($args[$i] === '--file' && ($i + 1) < $argCount) {
 			$path = $args[$i + 1];
 
-			if ($path !== '' && $path[0] !== '/') {
+			if ($path !== '' && $path[0] !== '/' && strpos($path, '--') !== 0) {
 				$args[$i + 1] = $origCwd . '/' . $path;
+				$i++;
 			}
-
-			$i++;
 		}
 	}
 }

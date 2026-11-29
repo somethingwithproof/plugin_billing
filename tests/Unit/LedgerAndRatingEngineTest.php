@@ -241,7 +241,7 @@ final class LedgerAndRatingEngineTest extends TestCase {
 			$burstSamples[] = ['bucket_ts' => $start + ($i * 300), 'in_bps' => 1_400_000_000, 'out_bps' => 100_000_000];
 		}
 
-		$warn = $forecaster->forecast($steppedContract, [1 => $burstSamples], $start, $end, $start + (5 * 86400));
+		$warn = $forecaster->forecast($steppedContract, [1 => $burstSamples], $start, $end, $start + (350 * 300));
 		$this->assertSame(8640, $warn['total_period_slots']);
 		$this->assertSame(432, $warn['burst_budget_slots']);
 		$this->assertSame(2160, $warn['burst_budget_minutes']);
@@ -255,7 +255,7 @@ final class LedgerAndRatingEngineTest extends TestCase {
 			$burstSamples[] = ['bucket_ts' => $start + ($i * 300), 'in_bps' => 1_400_000_000, 'out_bps' => 100_000_000];
 		}
 
-		$breached = $forecaster->forecast($steppedContract, [1 => $burstSamples], $start, $end, $start + (5 * 86400));
+		$breached = $forecaster->forecast($steppedContract, [1 => $burstSamples], $start, $end, $start + (450 * 300));
 		$this->assertSame('breached', $breached['severity']);
 		$this->assertTrue($breached['over_commit']);
 		$this->assertSame(0, $breached['remaining_burst_slots']);
@@ -388,7 +388,66 @@ final class LedgerAndRatingEngineTest extends TestCase {
 		], $pct, $start, $end);
 		$this->assertSame(200, $volume['line_items'][1]['unit_rate_minor']);
 
-		// Validation error branches: non-finite percentile, invalid stepSeconds, malformed TariffTier, watts interval<=0.
+		// Bounded last stepped tier extends in one slice and rounds once (not twice).
+		$singleBounded = $rater->rate([
+			'currency'       => 'USD',
+			'tariff_model'   => 'stepped',
+			'commit_units'   => 0,
+			'unit_divisor'   => 2,
+			'base_fee_minor' => 0,
+			'tiers_json'     => json_encode([['up_to_units' => 1, 'rate_minor' => 1]]),
+		], new \Somethingwithproof\Billing\Rating\PercentileResult(2, 2, 0, 1, 1, 0, 0, 0, []), $start, $end);
+		$this->assertSame(1, $singleBounded['overage_amount_minor']);
+
+		// Per-circuit maintenance under carry_forward skips the marked circuit without dropping healthy members or losing history.
+		$cfMaintC1 = [
+			['bucket_ts' => $start, 'in_bps' => 700_000_000, 'out_bps' => 0],
+			['bucket_ts' => $start + 300, 'in_bps' => 700_000_000, 'out_bps' => 0, 'quality_flag' => 'maint'],
+		];
+		$cfMaintC2 = [
+			['bucket_ts' => $start, 'in_bps' => 100_000_000, 'out_bps' => 0],
+			['bucket_ts' => $start + 300, 'in_bps' => 100_000_000, 'out_bps' => 0],
+		];
+		$cfMixed = $calc->compute([1 => $cfMaintC1, 2 => $cfMaintC2], $start, $start + (2 * 300), 50.0, 'in_only', 'floor', 'carry_forward');
+		$this->assertSame(100_000_000, $cfMixed->billableValue);
+
+		// BurstForecaster honors circuit active_until and contract gap_policy='exclude' on completed periods.
+		$exclContract = [
+			'currency'           => 'USD',
+			'tariff_model'       => 'flat',
+			'gap_policy'         => 'exclude',
+			'percentile'         => 95.0,
+			'commit_units'       => 500_000_000,
+			'unit_divisor'       => 1_000_000,
+			'base_fee_minor'     => 0,
+			'overage_rate_minor' => 100,
+		];
+		$completedFc = $forecaster->forecast(
+			$exclContract,
+			[1 => [['bucket_ts' => $start, 'in_bps' => 900_000_000, 'out_bps' => 0]]],
+			$start,
+			$start + (20 * 300),
+			$start + (20 * 300)
+		);
+		$this->assertSame(1, $completedFc['total_period_slots']);
+		$this->assertSame(0, $completedFc['burst_budget_slots']);
+		$this->assertTrue($completedFc['over_commit']);
+		$this->assertSame(40000, $completedFc['projected_overage_minor']);
+
+		$windowedFc = $forecaster->forecast(
+			$exclContract,
+			[1 => [['bucket_ts' => $start + 600, 'in_bps' => 900_000_000, 'out_bps' => 0]]],
+			$start,
+			$start + (10 * 300),
+			$start + (10 * 300),
+			[],
+			300,
+			[1 => ['active_from' => $start, 'active_until' => $start + 600]]
+		);
+		$this->assertSame(0, $windowedFc['consumed_burst_slots']);
+		$this->assertFalse($windowedFc['over_commit']);
+
+		// Validation error branches: non-finite percentile, invalid stepSeconds, malformed TariffTier, watts interval<=0, invoice total overflow.
 		foreach ([
 			static fn (): mixed => $calc->compute([], $start, $end, NAN),
 			static fn (): mixed => $calc->compute([], $start, $end, INF),
@@ -398,6 +457,14 @@ final class LedgerAndRatingEngineTest extends TestCase {
 			static fn (): mixed => TariffTier::parseList([['up_to_units' => 100]]),
 			static fn (): mixed => SampleIngestor::toResourceMicroUnits(100.0, 'watts', 0),
 			static fn (): mixed => SampleIngestor::toResourceMicroUnits(INF, 'kwh'),
+			static fn (): mixed => $rater->rate([
+				'currency'           => 'USD',
+				'tariff_model'       => 'flat',
+				'commit_units'       => 0,
+				'unit_divisor'       => 1,
+				'base_fee_minor'     => PHP_INT_MAX,
+				'overage_rate_minor' => 1,
+			], new \Somethingwithproof\Billing\Rating\PercentileResult(1, 1, 0, 1, 1, 0, 0, 0, []), $start, $end),
 		] as $fn) {
 			try {
 				$fn();

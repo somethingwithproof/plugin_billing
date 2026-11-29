@@ -80,7 +80,8 @@ function ss_billing_stats(): string {
 			}
 
 			$samples  = $repo->fetchSamplesByCircuit($ids, $monthStart, $monthEnd);
-			$forecast = $forecaster->forecast($contract, $samples, $monthStart, $monthEnd, $now);
+			$windows  = \Somethingwithproof\Billing\Rating\BurstForecaster::buildCircuitWindows($circuits);
+			$forecast = $forecaster->forecast($contract, $samples, $monthStart, $monthEnd, $now, array(), \Somethingwithproof\Billing\Rating\PercentileCalculator::STEP_SECONDS, $windows);
 
 			if ($forecast['over_commit']) {
 				$overCommitAccounts[$accountId] = true;

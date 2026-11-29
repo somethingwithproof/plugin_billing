@@ -156,12 +156,14 @@ final class StatementService {
 			$exEnd   = is_numeric($existingCode['period_end'] ?? null) ? (int) $existingCode['period_end'] : 0;
 
 			if ($exStart !== $periodStart || $exEnd !== $periodEnd) {
-				$statementCode = sprintf(
-					'STMT-%s-%s-%s',
-					strtoupper($contractCode),
-					gmdate('Ymd', $periodStart),
-					gmdate('Ymd', $periodEnd)
-				);
+				$suffix        = gmdate('YmdHis', $periodStart) . '-' . gmdate('YmdHis', $periodEnd);
+				$statementCode = sprintf('STMT-%s-%s', strtoupper($contractCode), $suffix);
+
+				if (strlen($statementCode) > 96) {
+					$hashPrefix    = substr(hash('sha256', strtoupper($contractCode)), 0, 8);
+					$maxContract   = max(1, 96 - strlen('STMT--' . $hashPrefix . '-' . $suffix));
+					$statementCode = sprintf('STMT-%s-%s-%s', substr(strtoupper($contractCode), 0, $maxContract), $hashPrefix, $suffix);
+				}
 			}
 		}
 

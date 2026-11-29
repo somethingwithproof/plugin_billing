@@ -46,6 +46,30 @@ final class BurstForecaster {
 	}
 
 	/**
+	 * Build a per-circuit active window map from BillingRepository circuit rows.
+	 *
+	 * @param list<array<string, mixed>> $circuits Circuit rows from listCircuitsForContract().
+	 * @return array<int, array{active_from: int, active_until: int}>
+	 */
+	public static function buildCircuitWindows(array $circuits): array {
+		$windows = [];
+
+		foreach ($circuits as $circuit) {
+			if (!is_numeric($circuit['id'] ?? null)) {
+				continue;
+			}
+
+			$cid           = (int) $circuit['id'];
+			$windows[$cid] = [
+				'active_from'  => is_numeric($circuit['active_from'] ?? null) ? (int) $circuit['active_from'] : 0,
+				'active_until' => is_numeric($circuit['active_until'] ?? null) ? (int) $circuit['active_until'] : 0,
+			];
+		}
+
+		return $windows;
+	}
+
+	/**
 	 * Produce a mid-cycle burst budget and overage projection for a contract.
 	 *
 	 * @param array<string, mixed> $contract Contract row.
@@ -55,6 +79,7 @@ final class BurstForecaster {
 	 * @param int $asOfTs Evaluation timestamp within the cycle.
 	 * @param list<array{start: int, end: int}> $maintWindows Optional Cacti maintenance windows.
 	 * @param int $stepSeconds Bucket width in seconds (default 300).
+	 * @param array<int, array{active_from?: int, active_until?: int}> $circuitWindows Optional per-circuit active windows.
 	 * @return array{
 	 *   contract_code: string,
 	 *   currency: string,
@@ -80,6 +105,7 @@ final class BurstForecaster {
 		int $asOfTs,
 		array $maintWindows = [],
 		int $stepSeconds = PercentileCalculator::STEP_SECONDS,
+		array $circuitWindows = [],
 	): array {
 		if ($stepSeconds <= 0) {
 			throw new BillingException('Bucket step seconds must be positive.');
@@ -91,6 +117,7 @@ final class BurstForecaster {
 
 		$percentile    = is_numeric($contract['percentile'] ?? null) ? (float) $contract['percentile'] : 95.0;
 		$dropRounding  = is_string($contract['drop_rounding'] ?? null) ? $contract['drop_rounding'] : 'floor';
+		$gapPolicy     = is_string($contract['gap_policy'] ?? null) ? $contract['gap_policy'] : 'exclude';
 		$directionMode = is_string($contract['direction_mode'] ?? null) ? $contract['direction_mode'] : 'max_in_out';
 		$metricType    = is_string($contract['metric_type'] ?? null) ? $contract['metric_type'] : 'bandwidth';
 		$commitUnits   = is_numeric($contract['commit_units'] ?? null) ? max(0, (int) $contract['commit_units']) : 0;
@@ -102,19 +129,22 @@ final class BurstForecaster {
 		$effStart = $contractStart > 0 ? max($periodStart, $contractStart) : $periodStart;
 		$effEnd   = $contractEnd > 0 ? min($periodEnd, $contractEnd) : $periodEnd;
 
-		// Filter samples strictly to observations at or before $asOfTs within the active contract interval.
+		// Filter samples strictly to observations before $asOfTs within both contract and circuit active windows.
 		$observedEnd     = min($effEnd, max($effStart, $asOfTs));
 		$observedSamples = [];
 		$aggregated      = [];
 
 		foreach ($circuitSamples as $circuitId => $samples) {
+			$cWin   = $circuitWindows[$circuitId] ?? [];
+			$cStart = isset($cWin['active_from']) && $cWin['active_from'] > 0 ? max($effStart, $cWin['active_from']) : $effStart;
+			$cEnd   = isset($cWin['active_until']) && $cWin['active_until'] > 0 ? min($observedEnd, $cWin['active_until']) : $observedEnd;
 			$filtered = [];
 
 			foreach ($samples as $sample) {
 				$rawTs = $sample['bucket_ts'];
 				$ts    = ($rawTs % $stepSeconds === 0) ? $rawTs : intdiv($rawTs, $stepSeconds) * $stepSeconds;
 
-				if ($ts < $effStart || $ts >= $observedEnd) {
+				if ($ts < $cStart || $ts >= $cEnd) {
 					continue;
 				}
 
@@ -136,18 +166,66 @@ final class BurstForecaster {
 			$observedSamples[$circuitId] = $filtered;
 		}
 
-		// Evaluate current Nth-percentile over the active contract interval (zero-filling future slots
-		// and excluding maintenance slots) so budget denominator and locked-in overage match rating exactly.
+		// Honor the contract gap policy on elapsed slots [effStart, observedEnd), while projecting
+		// only future unobserved slots [observedEnd, effEnd) as idle (0) so completed periods match
+		// StatementService::rateDryRun() exactly.
+		$projectedSamples = $observedSamples;
+		/** @var array<int, array{active_from: int, active_until: int}> $projectedWindows */
+		$projectedWindows = [];
+
+		foreach ($circuitWindows as $cid => $win) {
+			$projectedWindows[$cid] = [
+				'active_from'  => $win['active_from'] ?? 0,
+				'active_until' => $win['active_until'] ?? 0,
+			];
+		}
+
+		if ($observedEnd < $effEnd && $gapPolicy !== 'zero_fill') {
+			$futureGridStart = ($observedEnd % $stepSeconds === 0)
+				? $observedEnd
+				: (intdiv($observedEnd, $stepSeconds) + 1) * $stepSeconds;
+			$futureZeros     = [];
+
+			for ($ts = $futureGridStart; $ts < $effEnd; $ts += $stepSeconds) {
+				if (self::inMaintenance($ts, $maintWindows)) {
+					continue;
+				}
+
+				$futureZeros[] = ['bucket_ts' => $ts, 'in_bps' => 0, 'out_bps' => 0, 'resource_units' => 0, 'quality_flag' => 'ok'];
+			}
+
+			if ($gapPolicy === 'carry_forward') {
+				// Stop carrying elapsed member usage across unobserved future slots.
+				foreach (array_keys($observedSamples) as $cid) {
+					$existingWin            = $projectedWindows[$cid] ?? [];
+					$existingUntil          = $existingWin['active_until'] ?? 0;
+					$projectedWindows[$cid] = [
+						'active_from'  => $existingWin['active_from'] ?? 0,
+						'active_until' => $existingUntil > 0 ? min($existingUntil, $observedEnd) : $observedEnd,
+					];
+				}
+			}
+
+			if ($futureZeros !== []) {
+				$syntheticCid                    = ($projectedSamples !== [] ? max(array_keys($projectedSamples)) : 0) + 1;
+				$projectedSamples[$syntheticCid] = $futureZeros;
+				$projectedWindows[$syntheticCid] = [
+					'active_from'  => $futureGridStart,
+					'active_until' => $effEnd,
+				];
+			}
+		}
+
 		$currentResult = $this->calculator->compute(
-			$observedSamples,
+			$projectedSamples,
 			$periodStart,
 			$periodEnd,
 			$percentile,
 			$directionMode,
 			$dropRounding,
-			'zero_fill',
+			$gapPolicy,
 			$maintWindows,
-			[],
+			$projectedWindows,
 			$contractStart,
 			$contractEnd,
 			$metricType,

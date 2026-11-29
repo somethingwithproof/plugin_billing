@@ -123,6 +123,7 @@ final class StatementProof {
 			!is_array($snapshot['contract'] ?? null)
 			|| !is_array($snapshot['line_items'] ?? null)
 			|| !is_array($snapshot['dropped_peaks'] ?? null)
+			|| !array_is_list($snapshot['dropped_peaks'])
 		) {
 			return [
 				'valid'           => false,
@@ -130,6 +131,23 @@ final class StatementProof {
 				'stored_digest'   => $stored,
 				'reason'          => 'Stored snapshot_json is missing required contract, line_items, or dropped_peaks sections.',
 			];
+		}
+
+		foreach ($snapshot['dropped_peaks'] as $peak) {
+			if (
+				!is_array($peak)
+				|| !array_key_exists('bucket_ts', $peak)
+				|| !array_key_exists('value', $peak)
+				|| !is_int($peak['bucket_ts'])
+				|| !is_int($peak['value'])
+			) {
+				return [
+					'valid'           => false,
+					'expected_digest' => '',
+					'stored_digest'   => $stored,
+					'reason'          => 'Stored snapshot_json contains malformed dropped_peaks entries (expected integer bucket_ts and value).',
+				];
+			}
 		}
 
 		$normalized = [];

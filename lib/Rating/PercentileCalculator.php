@@ -270,6 +270,8 @@ final class PercentileCalculator {
 		$maintSeenTs = [];
 		/** @var array<int, bool> $sampleMaintOnlyTs */
 		$sampleMaintOnlyTs = [];
+		/** @var array<int, array<int, bool>> $maintByCircuitTs */
+		$maintByCircuitTs = [];
 		/** @var array<int, array{start: int, end: int}> $circuitBounds */
 		$circuitBounds = [];
 		/** @var array<int, array<int, array{in: int, out: int, res: int}>> $perCircuitByTs */
@@ -303,7 +305,8 @@ final class PercentileCalculator {
 					$maintSeenTs[$ts] = true;
 
 					if ($isSampleMaint) {
-						$sampleMaintOnlyTs[$ts] = true;
+						$sampleMaintOnlyTs[$ts]              = true;
+						$maintByCircuitTs[$ts][$circuitId]   = true;
 					}
 
 					continue;
@@ -413,6 +416,10 @@ final class PercentileCalculator {
 								continue;
 							}
 
+							if (isset($maintByCircuitTs[$ts][$cid])) {
+								continue;
+							}
+
 							if (isset($perCircuitByTs[$ts][$cid])) {
 								$lastByCircuit[$cid] = $perCircuitByTs[$ts][$cid];
 							}
@@ -450,6 +457,10 @@ final class PercentileCalculator {
 
 						foreach ($circuitBounds as $cid => $bounds) {
 							if ($ts < $bounds['start'] || $ts >= $bounds['end']) {
+								continue;
+							}
+
+							if (isset($maintByCircuitTs[$ts][$cid])) {
 								continue;
 							}
 

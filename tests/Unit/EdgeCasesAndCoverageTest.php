@@ -185,8 +185,12 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$this->assertCount(1, $adapter->fetchAssoc('SELECT * FROM x'));
 		$this->assertSame(1, $adapter->fetchCell('SELECT 1'));
 
-		// Save settings & Console hooks.
+		// Save settings & Console hooks (updates both CLI and web session settings caches).
+		$GLOBALS['config']['config_options_array'] = ['billing_default_currency' => 'USD'];
+		$_SESSION['sess_config_array']             = ['billing_default_currency' => 'USD'];
 		$this->assertTrue(billing_save_settings(Settings::fromRow(['billing_default_currency' => 'CAD'])));
+		$this->assertSame('CAD', $GLOBALS['config']['config_options_array']['billing_default_currency']);
+		$this->assertSame('CAD', $_SESSION['sess_config_array']['billing_default_currency']);
 		$GLOBALS['menu']                   = [];
 		$GLOBALS['tabs']                   = [];
 		$GLOBALS['settings']               = [];

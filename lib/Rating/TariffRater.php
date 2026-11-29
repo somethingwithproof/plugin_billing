@@ -158,7 +158,7 @@ final class TariffRater {
 			];
 		}
 
-		$totalMinor = $baseMinor + $overageMinor + $transferMinor;
+		$totalMinor = self::checkedAdd(self::checkedAdd($baseMinor, $overageMinor), $transferMinor);
 
 		return [
 			'currency'               => $currency,
@@ -319,18 +319,20 @@ final class TariffRater {
 		$totalMinor = 0;
 		$prevBound  = 0;
 		$breakdown  = [];
+		$lastIdx    = count($tiers) - 1;
 
-		foreach ($tiers as $tier) {
+		foreach ($tiers as $idx => $tier) {
 			if ($overageUnits <= $prevBound) {
 				break;
 			}
 
-			$upper      = $tier->upToUnits ?? $overageUnits;
+			// Extend the final tier to cover all remaining usage so its charge is rounded only once.
+			$upper      = ($idx === $lastIdx || $tier->upToUnits === null) ? $overageUnits : $tier->upToUnits;
 			$sliceUnits = min($overageUnits, $upper) - $prevBound;
 
 			if ($sliceUnits > 0) {
 				$sliceAmt    = self::scaleMinorUnits($tier->rateMinor, $sliceUnits, $unitDivisor);
-				$totalMinor += $sliceAmt;
+				$totalMinor  = self::checkedAdd($totalMinor, $sliceAmt);
 				$prevBound   = min($overageUnits, $upper);
 				$breakdown[] = [
 					'quantity_units'  => $sliceUnits,
@@ -340,19 +342,22 @@ final class TariffRater {
 			}
 		}
 
-		if ($overageUnits > $prevBound) {
-			$lastRate    = $tiers[count($tiers) - 1]->rateMinor;
-			$remUnits    = $overageUnits - $prevBound;
-			$remAmt      = self::scaleMinorUnits($lastRate, $remUnits, $unitDivisor);
-			$totalMinor += $remAmt;
-			$breakdown[] = [
-				'quantity_units'  => $remUnits,
-				'unit_rate_minor' => $lastRate,
-				'amount_minor'    => $remAmt,
-			];
+		return ['amount_minor' => $totalMinor, 'tiers' => $breakdown];
+	}
+
+	/**
+	 * Overflow-checked signed 64-bit integer addition for minor-unit invoice totals.
+	 *
+	 * @param int $a First addend.
+	 * @param int $b Second addend.
+	 * @return int Exact integer sum.
+	 */
+	private static function checkedAdd(int $a, int $b): int {
+		if (($b > 0 && $a > PHP_INT_MAX - $b) || ($b < 0 && $a < PHP_INT_MIN - $b)) {
+			throw new BillingException('Invoice minor-unit total exceeds supported 64-bit integer range.');
 		}
 
-		return ['amount_minor' => $totalMinor, 'tiers' => $breakdown];
+		return $a + $b;
 	}
 
 	/**

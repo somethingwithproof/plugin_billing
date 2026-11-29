@@ -121,13 +121,25 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		$missingSections['snapshot_json'] = json_encode(['contract' => []]);
 		$this->assertFalse($this->statements->verifyIntegrity($missingSections)['valid']);
 
-		// Disjoint period within the same UTC month gets a unique non-colliding statement_code.
+		// Malformed float value inside dropped_peaks must fail verification instead of silently casting to int.
+		$decodedSnap                        = json_decode((string) $stmt['snapshot_json'], true);
+		$this->assertIsArray($decodedSnap);
+		$decodedSnap['dropped_peaks'][0]['value'] = ((int) $decodedSnap['dropped_peaks'][0]['value']) + 0.5;
+		$floatPeakStmt                      = $stmt;
+		$floatPeakStmt['snapshot_json']     = json_encode($decodedSnap);
+		$this->assertFalse($this->statements->verifyIntegrity($floatPeakStmt)['valid']);
+
+		// Multiple sub-day disjoint periods on the same UTC date get distinct exact-timestamp fallback statement codes.
 		$secondStart = $this->periodEnd;
 		$secondEnd   = $secondStart + (10 * 300);
+		$thirdStart  = $secondEnd;
+		$thirdEnd    = $thirdStart + (10 * 300);
 		$stmt2       = $this->statements->finalize('TRANSIT-10G', $secondStart, $secondEnd, 'operator1');
+		$stmt3       = $this->statements->finalize('TRANSIT-10G', $thirdStart, $thirdEnd, 'operator1');
 		$this->assertNotSame($stmt['statement_code'], $stmt2['statement_code']);
-		$this->assertStringContainsString('20250101', (string) $stmt2['statement_code']);
+		$this->assertNotSame($stmt2['statement_code'], $stmt3['statement_code']);
 		$this->assertTrue($this->statements->verifyIntegrityByCode((string) $stmt2['statement_code'])['valid']);
+		$this->assertTrue($this->statements->verifyIntegrityByCode((string) $stmt3['statement_code'])['valid']);
 
 		// Finalizing a future periodEnd must be refused.
 		$this->expectException(BillingException::class);

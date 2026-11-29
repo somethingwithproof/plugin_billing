@@ -232,6 +232,10 @@ function billing_save_settings(\Somethingwithproof\Billing\Settings $settings): 
 		if (is_array($config) && isset($config['config_options_array']) && is_array($config['config_options_array'])) {
 			$config['config_options_array'][$name] = $value;
 		}
+
+		if (isset($_SESSION['sess_config_array']) && is_array($_SESSION['sess_config_array'])) {
+			$_SESSION['sess_config_array'][$name] = $value;
+		}
 	}
 
 	billing_reset_runtime();
@@ -472,7 +476,8 @@ function billing_poller_bottom(): void {
 			}
 
 			$samples  = $repo->fetchSamplesByCircuit($ids, $monthStart, $monthEnd);
-			$forecast = $forecaster->forecast($contract, $samples, $monthStart, $monthEnd, $now);
+			$windows  = \Somethingwithproof\Billing\Rating\BurstForecaster::buildCircuitWindows($circuits);
+			$forecast = $forecaster->forecast($contract, $samples, $monthStart, $monthEnd, $now, array(), \Somethingwithproof\Billing\Rating\PercentileCalculator::STEP_SECONDS, $windows);
 
 			if ($forecast['severity'] !== 'ok') {
 				\Somethingwithproof\Billing\Log::warning(sprintf(

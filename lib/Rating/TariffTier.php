@@ -75,15 +75,34 @@ final class TariffTier {
 
 		foreach ($raw as $entry) {
 			if (!is_array($entry)) {
-				continue;
+				throw new BillingException('Tariff tier entry must be an object.');
 			}
 
-			$upTo = isset($entry['up_to_units']) && is_numeric($entry['up_to_units'])
-				? (int) $entry['up_to_units']
-				: null;
-			$rate = isset($entry['rate_minor']) && is_numeric($entry['rate_minor'])
-				? (int) $entry['rate_minor']
-				: 0;
+			$rawUpTo = $entry['up_to_units'] ?? null;
+
+			if ($rawUpTo === null) {
+				$upTo = null;
+			} elseif (is_int($rawUpTo)) {
+				$upTo = $rawUpTo;
+			} elseif (is_string($rawUpTo) && preg_match('/^-?\d+$/', trim($rawUpTo)) === 1) {
+				$upTo = (int) trim($rawUpTo);
+			} else {
+				throw new BillingException('Tariff tier up_to_units must be an integer or null.');
+			}
+
+			if (!array_key_exists('rate_minor', $entry)) {
+				throw new BillingException('Tariff tier rate_minor is required.');
+			}
+
+			$rawRate = $entry['rate_minor'];
+
+			if (is_int($rawRate)) {
+				$rate = $rawRate;
+			} elseif (is_string($rawRate) && preg_match('/^-?\d+$/', trim($rawRate)) === 1) {
+				$rate = (int) trim($rawRate);
+			} else {
+				throw new BillingException('Tariff tier rate_minor must be an integer.');
+			}
 
 			$tiers[] = new self($upTo, $rate);
 		}

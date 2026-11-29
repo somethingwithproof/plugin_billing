@@ -134,6 +134,10 @@ final class StatementService {
 		string $finalizedBy = 'system',
 		array $maintWindows = [],
 	): array {
+		if ($periodEnd > time()) {
+			throw new BillingException('Cannot finalize a billing statement for an open or future period (period_end must be <= current time).');
+		}
+
 		$dryRun   = $this->rateDryRun($contractCode, $periodStart, $periodEnd, $maintWindows);
 		$contract = is_array($dryRun['contract'] ?? null) ? $dryRun['contract'] : [];
 		$pct      = is_array($dryRun['percentile_result'] ?? null) ? $dryRun['percentile_result'] : [];
@@ -145,6 +149,21 @@ final class StatementService {
 		$unitDivisor   = is_numeric($contract['unit_divisor'] ?? null) ? max(1, (int) $contract['unit_divisor']) : 1000000;
 		$mbpsX1000     = intdiv($billableUnits * 1000 + intdiv($unitDivisor, 2), $unitDivisor);
 		$statementCode = sprintf('STMT-%s-%s', strtoupper($contractCode), gmdate('Ym', $periodStart));
+		$existingCode  = $this->repository->findStatementByCode($statementCode);
+
+		if ($existingCode !== null) {
+			$exStart = is_numeric($existingCode['period_start'] ?? null) ? (int) $existingCode['period_start'] : 0;
+			$exEnd   = is_numeric($existingCode['period_end'] ?? null) ? (int) $existingCode['period_end'] : 0;
+
+			if ($exStart !== $periodStart || $exEnd !== $periodEnd) {
+				$statementCode = sprintf(
+					'STMT-%s-%s-%s',
+					strtoupper($contractCode),
+					gmdate('Ymd', $periodStart),
+					gmdate('Ymd', $periodEnd)
+				);
+			}
+		}
 
 		$contractSnapshot = [
 			'contract_code'         => $contract['contract_code'] ?? $contractCode,

@@ -214,4 +214,15 @@ jobs:
           set -euo pipefail
           php plugins/billing/cli/billing.php health --format=json
           php plugins/billing/cli/billing.php export --format=json
-          php plugins/billing/scripts/ss_billing_stats.php
+          stats_out="$(php plugins/billing/scripts/ss_billing_stats.php)"
+          echo "$stats_out"
+          if [ "$stats_out" = "U" ] || [[ "$stats_out" == *":U"* ]]; then
+            echo "ss_billing_stats.php returned unknown output" >&2
+            exit 1
+          fi
+          for field in accounts_active contracts_active circuits_total statements_finalized accounts_over_commit burst_warning_count exports_failed samples_24h; do
+            if ! [[ "$stats_out" =~ (^|[[:space:]])${field}:[0-9]+([[:space:]]|$) ]]; then
+              echo "Missing or non-numeric field ${field} in ss_billing_stats.php output" >&2
+              exit 1
+            fi
+          done

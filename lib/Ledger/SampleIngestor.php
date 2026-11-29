@@ -260,14 +260,29 @@ final class SampleIngestor {
 		$type = strtolower(trim($unitType));
 
 		if ($type === 'watts') {
-			// Convert average watts over intervalSeconds into kWh micro-units: (W * s) / 3,600,000 * 1e6.
-			$kwh = ($units * (float) $intervalSeconds) / 3600000.0;
+			if ($intervalSeconds <= 0) {
+				throw new BillingException('Interval seconds must be positive for watts conversion.');
+			}
 
-			return (int) round($kwh * self::MICRO_UNIT_SCALE);
+			// Convert average watts over intervalSeconds into kWh micro-units: (W * s) / 3,600,000 * 1e6.
+			$kwh    = ($units * (float) $intervalSeconds) / 3600000.0;
+			$scaled = round($kwh * self::MICRO_UNIT_SCALE);
+
+			if (!is_finite($scaled) || $scaled < 0.0 || $scaled > (float) PHP_INT_MAX) {
+				throw new BillingException('Converted resource micro-units exceed supported integer range.');
+			}
+
+			return (int) $scaled;
 		}
 
 		if (in_array($type, ['kwh', 'tib_hours', 'gpu_hours'], true)) {
-			return (int) round($units * self::MICRO_UNIT_SCALE);
+			$scaled = round($units * self::MICRO_UNIT_SCALE);
+
+			if (!is_finite($scaled) || $scaled < 0.0 || $scaled > (float) PHP_INT_MAX) {
+				throw new BillingException('Converted resource micro-units exceed supported integer range.');
+			}
+
+			return (int) $scaled;
 		}
 
 		throw new BillingException('Unsupported resource unit type: ' . $unitType);

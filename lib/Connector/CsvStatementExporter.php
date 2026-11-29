@@ -61,6 +61,8 @@ final class CsvStatementExporter {
 		foreach ($rows as $row) {
 			$totalMinor = is_numeric($row['total_amount_minor'] ?? null) ? (int) $row['total_amount_minor'] : 0;
 			$mbpsX1000  = is_numeric($row['billable_mbps_x1000'] ?? null) ? (int) $row['billable_mbps_x1000'] : 0;
+			$currency   = strtoupper(self::asString($row['currency'] ?? 'USD'));
+			$mbpsSign   = $mbpsX1000 < 0 ? '-' : '';
 
 			$fields = [
 				self::asString($row['statement_code'] ?? ''),
@@ -68,14 +70,14 @@ final class CsvStatementExporter {
 				self::asString($row['account_name'] ?? ''),
 				gmdate('Y-m-d\TH:i:s\Z', self::asInt($row['period_start'] ?? 0)),
 				gmdate('Y-m-d\TH:i:s\Z', self::asInt($row['period_end'] ?? 0)),
-				strtoupper(self::asString($row['currency'] ?? 'USD')),
+				$currency,
 				(string) self::asInt($row['billable_units'] ?? 0),
-				sprintf('%d.%03d', intdiv($mbpsX1000, 1000), $mbpsX1000 % 1000),
+				sprintf('%s%d.%03d', $mbpsSign, abs(intdiv($mbpsX1000, 1000)), abs($mbpsX1000 % 1000)),
 				(string) self::asInt($row['base_amount_minor'] ?? 0),
 				(string) self::asInt($row['overage_amount_minor'] ?? 0),
 				(string) self::asInt($row['transfer_amount_minor'] ?? 0),
 				(string) $totalMinor,
-				ConnectorPayloadBuilder::formatDecimalMajor($totalMinor),
+				ConnectorPayloadBuilder::formatDecimalMajor($totalMinor, $currency),
 				(string) self::asInt($row['sample_count'] ?? 0),
 				(string) self::asInt($row['dropped_count'] ?? 0),
 				self::asString($row['status'] ?? 'finalized'),
@@ -113,7 +115,7 @@ final class CsvStatementExporter {
 		$lead    = $trimmed !== '' ? $trimmed[0] : '';
 
 		if (
-			in_array($first, ['=', '+', '-', '@', "\t", "\r"], true)
+			in_array($first, ['=', '+', '-', '@', "\t", "\r", "\n"], true)
 			|| in_array($lead, ['=', '+', '-', '@'], true)
 		) {
 			return "'" . $value;

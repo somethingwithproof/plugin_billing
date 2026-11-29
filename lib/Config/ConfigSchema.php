@@ -74,7 +74,7 @@ final class ConfigSchema {
 		if (array_key_exists('billing_default_percentile', $config)) {
 			$val = $config['billing_default_percentile'];
 
-			if ((!is_int($val) && !is_float($val)) || (float) $val < 50.0 || (float) $val > 100.0) {
+			if ((!is_int($val) && !is_float($val)) || !is_finite((float) $val) || (float) $val < 50.0 || (float) $val > 100.0) {
 				$errors[] = 'billing_default_percentile must be a number between 50.0 and 100.0.';
 			}
 		}
@@ -106,7 +106,7 @@ final class ConfigSchema {
 		if (array_key_exists('billing_spike_multiplier', $config)) {
 			$val = $config['billing_spike_multiplier'];
 
-			if ((!is_int($val) && !is_float($val)) || (float) $val < 1.0 || (float) $val > 5.0) {
+			if ((!is_int($val) && !is_float($val)) || !is_finite((float) $val) || (float) $val < 1.0 || (float) $val > 5.0) {
 				$errors[] = 'billing_spike_multiplier must be between 1.0 and 5.0.';
 			}
 		}
@@ -176,10 +176,19 @@ final class ConfigSchema {
 	 */
 	public static function plan(array $current, array $desired): array {
 		ksort($desired, SORT_STRING);
-		$actions = [];
+		$floatFields = ['billing_default_percentile' => true, 'billing_spike_multiplier' => true];
+		$actions     = [];
 
 		foreach ($desired as $field => $targetValue) {
 			$liveValue = $current[$field] ?? null;
+
+			if (isset($floatFields[$field]) && (is_int($targetValue) || is_float($targetValue))) {
+				$targetValue = (float) $targetValue;
+			}
+
+			if (isset($floatFields[$field]) && (is_int($liveValue) || is_float($liveValue))) {
+				$liveValue = (float) $liveValue;
+			}
 
 			if ($liveValue !== $targetValue) {
 				$actions[] = [

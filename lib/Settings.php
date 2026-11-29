@@ -147,8 +147,9 @@ final class Settings {
 			: 90;
 		$critPct = max($warnPct + 1 <= 100 ? $warnPct + 1 : 100, min(100, $critPct));
 
-		$keepRaw    = $row['billing_uninstall_keep_tables'] ?? 'on';
-		$keepTables = $keepRaw === '' ? true : self::parseBool($keepRaw);
+		$keepTables = array_key_exists('billing_uninstall_keep_tables', $row)
+			? self::parseBool($row['billing_uninstall_keep_tables'])
+			: true;
 
 		return new self(
 			$percentile,

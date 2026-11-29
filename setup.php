@@ -173,17 +173,21 @@ function billing_setup_hooks(): void {
  * @return void
  */
 function plugin_billing_uninstall(): void {
-	if (!billing_boot()) {
+	$keepSetting = read_config_option('billing_uninstall_keep_tables');
+	$keepTables  = $keepSetting === null || $keepSetting === false || $keepSetting !== '';
+
+	if ($keepTables) {
+		if (function_exists('db_execute_prepared')) {
+			db_execute_prepared("DELETE FROM plugin_db_changes WHERE plugin = ? AND method = 'create'", array('billing'));
+		}
+
+		cacti_log('NOTE: Uninstall kept plugin_billing tables as configured', false, 'BILLING');
+
 		return;
 	}
 
-	$schema = new \Somethingwithproof\Billing\Schema(false);
-
-	if (read_config_option('billing_uninstall_keep_tables') !== '') {
-		$schema->untrackTables();
-		cacti_log('NOTE: Uninstall kept plugin_billing tables as configured', false, 'BILLING');
-	} else {
-		$schema->forgetVersion();
+	if (function_exists('db_execute_prepared')) {
+		db_execute_prepared('DELETE FROM settings WHERE name = ?', array('billing_schema_version'));
 	}
 }
 
@@ -209,6 +213,8 @@ function billing_settings(): \Somethingwithproof\Billing\Settings {
  * @return bool
  */
 function billing_save_settings(\Somethingwithproof\Billing\Settings $settings): bool {
+	global $config;
+
 	if (!function_exists('db_execute_prepared')) {
 		return false;
 	}
@@ -221,6 +227,10 @@ function billing_save_settings(\Somethingwithproof\Billing\Settings $settings): 
 
 		if (!$ok) {
 			return false;
+		}
+
+		if (is_array($config) && isset($config['config_options_array']) && is_array($config['config_options_array'])) {
+			$config['config_options_array'][$name] = $value;
 		}
 	}
 
@@ -315,11 +325,11 @@ function billing_config_arrays(): void {
 function billing_config_settings(): void {
 	global $tabs, $settings;
 
-	if (PHP_SAPI !== 'cli' && !api_plugin_user_realm_auth(\Somethingwithproof\Billing\Pages::ADMIN)) {
+	if (!billing_boot()) {
 		return;
 	}
 
-	if (!billing_boot()) {
+	if (PHP_SAPI !== 'cli' && !api_plugin_user_realm_auth(\Somethingwithproof\Billing\Pages::ADMIN)) {
 		return;
 	}
 

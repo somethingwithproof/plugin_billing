@@ -45,7 +45,7 @@ final class CsrfGuard {
 	public static function token(array &$session): string {
 		$existing = $session[self::SESSION_KEY] ?? null;
 
-		if (is_string($existing) && strlen($existing) === 64 && ctype_xdigit($existing)) {
+		if (is_string($existing) && preg_match('/^[0-9a-fA-F]{64}$/', $existing) === 1) {
 			return $existing;
 		}
 
@@ -77,11 +77,11 @@ final class CsrfGuard {
 	public static function verify(array $session, string $submitted): bool {
 		$expected = $session[self::SESSION_KEY] ?? null;
 
-		if (!is_string($expected) || strlen($expected) !== 64 || !ctype_xdigit($expected)) {
+		if (!is_string($expected) || preg_match('/^[0-9a-fA-F]{64}$/', $expected) !== 1) {
 			return false;
 		}
 
-		if ($submitted === '' || strlen($submitted) !== 64 || !ctype_xdigit($submitted)) {
+		if ($submitted === '' || preg_match('/^[0-9a-fA-F]{64}$/', $submitted) !== 1) {
 			return false;
 		}
 

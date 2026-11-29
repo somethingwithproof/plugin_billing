@@ -105,8 +105,33 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		$this->assertStringContainsString('mismatch', $bad['reason']);
 
 		// Re-finalizing same contract & period must be refused.
+		try {
+			$this->statements->finalize('TRANSIT-10G', $this->periodStart, $this->periodEnd, 'operator1');
+			$this->fail('Expected re-finalization of identical period to throw.');
+		} catch (BillingException) {
+			$this->addToAssertionCount(1);
+		}
+
+		// Tampering with finalized_by or omitting snapshot sections must fail proof verification.
+		$tamperedActor                 = $stmt;
+		$tamperedActor['finalized_by'] = 'other-actor';
+		$this->assertFalse($this->statements->verifyIntegrity($tamperedActor)['valid']);
+
+		$missingSections                  = $stmt;
+		$missingSections['snapshot_json'] = json_encode(['contract' => []]);
+		$this->assertFalse($this->statements->verifyIntegrity($missingSections)['valid']);
+
+		// Disjoint period within the same UTC month gets a unique non-colliding statement_code.
+		$secondStart = $this->periodEnd;
+		$secondEnd   = $secondStart + (10 * 300);
+		$stmt2       = $this->statements->finalize('TRANSIT-10G', $secondStart, $secondEnd, 'operator1');
+		$this->assertNotSame($stmt['statement_code'], $stmt2['statement_code']);
+		$this->assertStringContainsString('20250101', (string) $stmt2['statement_code']);
+		$this->assertTrue($this->statements->verifyIntegrityByCode((string) $stmt2['statement_code'])['valid']);
+
+		// Finalizing a future periodEnd must be refused.
 		$this->expectException(BillingException::class);
-		$this->statements->finalize('TRANSIT-10G', $this->periodStart, $this->periodEnd, 'operator1');
+		$this->statements->finalize('TRANSIT-10G', time() - 300, time() + 86400, 'operator1');
 	}
 
 	public function testAllSixErpAdaptersFocusExportCsvAndSignedWebhooks(): void {
@@ -129,6 +154,25 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		$this->assertCount(2, $focus);
 		$this->assertSame('1.0', $focus[0]['FocusVersion']);
 		$this->assertSame($stmt['proof_sha256'], $focus[0]['x_ProofSha256']);
+		$this->assertSame(300.0, $focus[1]['PricingQuantity']);
+		$this->assertSame(800.0, $focus[1]['ConsumedQuantity']);
+
+		// Blank external_ref falls back to account_code; currency decimals & PHP_INT_MIN formatting; Kill Bill metric mapping.
+		$blankRefAcct = array_merge($account, ['external_ref' => '   ']);
+		$stripeFallback = $builder->build('stripe', $blankRefAcct, $stmt);
+		$this->assertSame('ISP-CUST-1', $stripeFallback['customer']);
+		$this->assertSame('1500', ConnectorPayloadBuilder::formatDecimalMajor(1500, 'JPY'));
+		$this->assertSame('1.500', ConnectorPayloadBuilder::formatDecimalMajor(1500, 'KWD'));
+		$this->assertSame('-92233720368547758.08', ConnectorPayloadBuilder::formatDecimalMajor(PHP_INT_MIN, 'USD'));
+
+		$powerStmt = array_merge($stmt, [
+			'snapshot_json' => json_encode([
+				'contract'   => ['metric_type' => 'power', 'unit_divisor' => 1000000],
+				'line_items' => [['code' => 'overage', 'description' => 'Power', 'quantity' => 10.0, 'unit_rate_minor' => 15, 'amount_minor' => 150]],
+			]),
+		]);
+		$kbPower = $builder->build('killbill', $account, $powerStmt);
+		$this->assertSame('kwh_micro', $kbPower['unitUsageRecords'][0]['unitType']);
 
 		$csv = CsvStatementExporter::exportStatements([
 			array_merge($stmt, ['account_code' => $account['account_code'], 'account_name' => $account['name']]),

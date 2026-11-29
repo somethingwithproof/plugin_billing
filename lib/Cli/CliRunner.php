@@ -271,7 +271,12 @@ final class CliRunner {
 	 */
 	private function cmdPlan(array $opts, string $format): array {
 		$desired = self::loadJsonConfigFile($opts['file'] ?? '');
+		$current = ($this->settingsReader)()->toConfigArray();
 		$errors  = ConfigSchema::validate($desired);
+
+		if ($errors === []) {
+			$errors = ConfigSchema::validate(array_merge($current, $desired));
+		}
 
 		if ($errors !== []) {
 			return [
@@ -281,7 +286,7 @@ final class CliRunner {
 			];
 		}
 
-		$plan = ConfigSchema::plan(($this->settingsReader)()->toConfigArray(), $desired);
+		$plan = ConfigSchema::plan($current, $desired);
 
 		return $this->emit($plan, $format);
 	}
@@ -295,7 +300,12 @@ final class CliRunner {
 	 */
 	private function cmdApply(array $opts, string $format): array {
 		$desired = self::loadJsonConfigFile($opts['file'] ?? '');
+		$current = ($this->settingsReader)()->toConfigArray();
 		$errors  = ConfigSchema::validate($desired);
+
+		if ($errors === []) {
+			$errors = ConfigSchema::validate(array_merge($current, $desired));
+		}
 
 		if ($errors !== []) {
 			return [
@@ -305,7 +315,6 @@ final class CliRunner {
 			];
 		}
 
-		$current = ($this->settingsReader)()->toConfigArray();
 		$plan    = ConfigSchema::plan($current, $desired);
 		$confirm = trim($opts['confirm'] ?? '');
 
@@ -421,11 +430,12 @@ final class CliRunner {
 			throw new BillingException('Required timestamp parameter is missing.');
 		}
 
-		if (ctype_digit($trimmed)) {
+		if (preg_match('/^\d+$/', $trimmed) === 1) {
 			return (int) $trimmed;
 		}
 
-		$ts = strtotime($trimmed . (str_contains($trimmed, 'T') || str_contains($trimmed, 'Z') ? '' : ' UTC'));
+		$hasTimezone = preg_match('/(?:[Zz]|[+-]\d{2}:?\d{2}|\b(?:UTC|GMT)\b)$/', $trimmed) === 1;
+		$ts          = strtotime($hasTimezone ? $trimmed : $trimmed . ' UTC');
 
 		if ($ts === false) {
 			throw new BillingException('Invalid timestamp value: ' . $trimmed);

@@ -61,6 +61,20 @@ final class Log {
 	}
 
 	/**
+	 * Scrub credentials, auth headers, and control characters from log messages.
+	 *
+	 * @param string $message Raw log message.
+	 * @return string Single-line redacted message.
+	 */
+	public static function sanitize(string $message): string {
+		$clean = preg_replace('/[\r\n\t]+/', ' ', $message) ?? $message;
+		$clean = preg_replace('/Authorization:\s*(?:Basic|Bearer)\s+\S+/i', 'Authorization: [REDACTED]', $clean) ?? $clean;
+		$clean = preg_replace('/https?:\/\/[^\/\s@]+:[^\/\s@]+@/i', 'https://[REDACTED]@', $clean) ?? $clean;
+
+		return trim($clean);
+	}
+
+	/**
 	 * Forward a formatted severity message to Cacti's logger when available.
 	 *
 	 * @param string $level Severity prefix (NOTE, WARNING, ERROR).
@@ -69,7 +83,7 @@ final class Log {
 	 */
 	private static function emit(string $level, string $message): void {
 		if (function_exists('cacti_log')) {
-			cacti_log($level . ': ' . $message, false, self::ENVIRON);
+			cacti_log($level . ': ' . self::sanitize($message), false, self::ENVIRON);
 		}
 	}
 }

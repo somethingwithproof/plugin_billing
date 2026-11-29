@@ -29,6 +29,7 @@ use Somethingwithproof\Billing\Ledger\SampleIngestor;
 use Somethingwithproof\Billing\Rating\BurstForecaster;
 use Somethingwithproof\Billing\Rating\PercentileCalculator;
 use Somethingwithproof\Billing\Rating\TariffRater;
+use Somethingwithproof\Billing\Rating\TariffTier;
 
 final class LedgerAndRatingEngineTest extends TestCase {
 	public function testSampleIngestor64BitWrapSpikeCapAndAppendOnlyImmutability(): void {
@@ -288,5 +289,122 @@ final class LedgerAndRatingEngineTest extends TestCase {
 
 		$this->expectException(BillingException::class);
 		$calc->compute([], $end, $start);
+	}
+
+	public function testRatingBoundaryMaintPerMemberCarryForwardOverflowAndForecastEdgeCases(): void {
+		$calc  = new PercentileCalculator();
+		$rater = new TariffRater();
+		$start = 1735689600;
+		$end   = $start + (10 * 300);
+
+		// Out-of-period samples before $start and at/after $end must be excluded even when huge.
+		$boundedSamples = [
+			['bucket_ts' => $start - 300, 'in_bps' => 9_999_999_999, 'out_bps' => 0],
+			['bucket_ts' => $start, 'in_bps' => 100_000_000, 'out_bps' => 0],
+			['bucket_ts' => $start + 300, 'in_bps' => 200_000_000, 'out_bps' => 0],
+			['bucket_ts' => $end, 'in_bps' => 9_999_999_999, 'out_bps' => 0],
+		];
+		$bounded = $calc->compute([1 => $boundedSamples], $start, $end, 95.0, 'in_only', 'floor', 'exclude');
+		$this->assertSame(2, $bounded->effectiveSamples);
+		$this->assertSame(200_000_000, $bounded->billableValue);
+
+		// Maint-flagged buckets must stay excluded under zero_fill and carry_forward.
+		$maintSamples = [
+			['bucket_ts' => $start, 'in_bps' => 100_000_000, 'out_bps' => 0, 'quality_flag' => 'ok'],
+			['bucket_ts' => $start + 300, 'in_bps' => 900_000_000, 'out_bps' => 0, 'quality_flag' => 'maint'],
+		];
+		$zMaint  = $calc->compute([1 => $maintSamples], $start, $start + (3 * 300), 95.0, 'in_only', 'floor', 'zero_fill');
+		$cfMaint = $calc->compute([1 => $maintSamples], $start, $start + (3 * 300), 95.0, 'in_only', 'floor', 'carry_forward');
+		$this->assertSame(1, $zMaint->maintExcludedCount);
+		$this->assertSame(2, $zMaint->effectiveSamples);
+		$this->assertSame(100_000_000, $zMaint->billableValue);
+		$this->assertSame(1, $cfMaint->maintExcludedCount);
+		$this->assertSame(2, $cfMaint->effectiveSamples);
+		$this->assertSame(100_000_000, $cfMaint->billableValue);
+
+		// Per-member carry_forward stops carrying an expired member circuit while continuing an active circuit.
+		$c1 = [['bucket_ts' => $start, 'in_bps' => 500_000_000, 'out_bps' => 0]];
+		$c2 = [['bucket_ts' => $start, 'in_bps' => 200_000_000, 'out_bps' => 0]];
+		$windows = [
+			1 => ['active_from' => $start, 'active_until' => $start + 300],
+			2 => ['active_from' => $start, 'active_until' => $start + (4 * 300)],
+		];
+		$cfPerMember = $calc->compute([1 => $c1, 2 => $c2], $start, $start + (4 * 300), 50.0, 'in_only', 'floor', 'carry_forward', [], $windows);
+		// Bucket 0 = 700M, Buckets 1..3 = 200M only (circuit 1 expired) -> 50th percentile (drop 2) = 200M.
+		$this->assertSame(4, $cfPerMember->effectiveSamples);
+		$this->assertSame(200_000_000, $cfPerMember->billableValue);
+
+		// BurstForecaster: separate_in_out, future samples after $asOfTs excluded, maint excluded from budget denominator.
+		$forecaster = new BurstForecaster($calc, $rater, 70, 90);
+		$sepContract = [
+			'currency'           => 'USD',
+			'tariff_model'       => 'flat',
+			'direction_mode'     => 'separate_in_out',
+			'percentile'         => 95.0,
+			'commit_units'       => 500_000_000,
+			'unit_divisor'       => 1_000_000,
+			'base_fee_minor'     => 10000,
+			'overage_rate_minor' => 100,
+		];
+		$sepSamples = [
+			// Ingress bursts above 500M while egress stays low; bucket 1 is maint; bucket 5 is after $asOfTs.
+			['bucket_ts' => $start, 'in_bps' => 700_000_000, 'out_bps' => 100_000_000],
+			['bucket_ts' => $start + 300, 'in_bps' => 900_000_000, 'out_bps' => 900_000_000, 'quality_flag' => 'maint'],
+			['bucket_ts' => $start + 600, 'in_bps' => 100_000_000, 'out_bps' => 800_000_000],
+			['bucket_ts' => $start + 1500, 'in_bps' => 999_000_000, 'out_bps' => 999_000_000],
+		];
+		$fc = $forecaster->forecast($sepContract, [1 => $sepSamples], $start, $start + (20 * 300), $start + 900);
+		$this->assertSame(19, $fc['total_period_slots']);
+		// In separate_in_out, ingress bursts in 1 bucket and egress bursts in 1 bucket independently -> max(1, 1) = 1 (vs 2 under max_in_out).
+		$this->assertSame(1, $fc['consumed_burst_slots']);
+		$this->assertSame(800_000_000, $fc['current_percentile_units']);
+		$fcMax = $forecaster->forecast(array_merge($sepContract, ['direction_mode' => 'max_in_out']), [1 => $sepSamples], $start, $start + (20 * 300), $start + 900);
+		$this->assertSame(2, $fcMax['consumed_burst_slots']);
+
+		// TariffRater overflow-safe gcd===1 scaling & tier breakdown metadata.
+		$this->assertSame(2_000_000_000_000, TariffRater::scaleMinorUnits(1_000_000_000_001, 2_000_000_000_000, 1_000_000_000_001));
+		$steppedTiers = json_encode([
+			['up_to_units' => 200_000_000, 'rate_minor' => 300],
+			['up_to_units' => null, 'rate_minor' => 200],
+		]);
+		$pct = new \Somethingwithproof\Billing\Rating\PercentileResult(1_500_000_000, 1_500_000_000, 0, 100, 100, 5, 0, 0, []);
+		$stepped = $rater->rate([
+			'currency'       => 'USD',
+			'tariff_model'   => 'stepped',
+			'commit_units'   => 1_000_000_000,
+			'unit_divisor'   => 1_000_000,
+			'base_fee_minor' => 100000,
+			'tiers_json'     => $steppedTiers,
+		], $pct, $start, $end);
+		$this->assertCount(2, $stepped['line_items'][1]['tier_breakdown']);
+
+		$volume = $rater->rate([
+			'currency'       => 'USD',
+			'tariff_model'   => 'volume',
+			'commit_units'   => 1_000_000_000,
+			'unit_divisor'   => 1_000_000,
+			'base_fee_minor' => 100000,
+			'tiers_json'     => $steppedTiers,
+		], $pct, $start, $end);
+		$this->assertSame(200, $volume['line_items'][1]['unit_rate_minor']);
+
+		// Validation error branches: non-finite percentile, invalid stepSeconds, malformed TariffTier, watts interval<=0.
+		foreach ([
+			static fn (): mixed => $calc->compute([], $start, $end, NAN),
+			static fn (): mixed => $calc->compute([], $start, $end, INF),
+			static fn (): mixed => $forecaster->forecast($sepContract, [], $start, $end, $end, [], 0),
+			static fn (): mixed => TariffTier::parseList([['up_to_units' => 'bad', 'rate_minor' => 100]]),
+			static fn (): mixed => TariffTier::parseList([['up_to_units' => 100, 'rate_minor' => '100.5']]),
+			static fn (): mixed => TariffTier::parseList([['up_to_units' => 100]]),
+			static fn (): mixed => SampleIngestor::toResourceMicroUnits(100.0, 'watts', 0),
+			static fn (): mixed => SampleIngestor::toResourceMicroUnits(INF, 'kwh'),
+		] as $fn) {
+			try {
+				$fn();
+				$this->fail('Expected BillingException.');
+			} catch (BillingException) {
+				$this->addToAssertionCount(1);
+			}
+		}
 	}
 }

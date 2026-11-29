@@ -65,8 +65,8 @@ final class OutboundGuard {
 	public function validateUrl(string $url): array {
 		$trimmed = trim($url);
 
-		if ($trimmed === '' || strlen($trimmed) > 512) {
-			throw new BillingException('Webhook URL must be non-empty and at most 512 characters.');
+		if ($trimmed === '' || strlen($trimmed) > 512 || preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1) {
+			throw new BillingException('Webhook URL must be non-empty, control-character free, and at most 512 characters.');
 		}
 
 		$parts = parse_url($trimmed);
@@ -83,6 +83,10 @@ final class OutboundGuard {
 
 		if (isset($parts['user']) || isset($parts['pass'])) {
 			throw new BillingException('Webhook URL must not embed credentials.');
+		}
+
+		if (isset($parts['fragment'])) {
+			throw new BillingException('Webhook URL must not contain a fragment.');
 		}
 
 		$host = strtolower(trim((string) ($parts['host'] ?? ''), '[]'));
@@ -130,11 +134,25 @@ final class OutboundGuard {
 			return true;
 		}
 
-		// Handle IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) by unwrapping to IPv4.
-		if (strlen($packed) === 16 && str_starts_with($packed, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")) {
-			$v4 = inet_ntop(substr($packed, 12, 4));
+		// Handle IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) IPv6 addresses by unwrapping to IPv4.
+		if (strlen($packed) === 16) {
+			$prefix = substr($packed, 0, 12);
+			$suffix = substr($packed, 12, 4);
 
-			return !is_string($v4) || self::isBlockedIpv4($v4);
+			if ($prefix === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff") {
+				$v4 = inet_ntop($suffix);
+
+				return !is_string($v4) || self::isBlockedIpv4($v4);
+			}
+
+			if ($prefix === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+				&& $suffix !== "\x00\x00\x00\x00"
+				&& $suffix !== "\x00\x00\x00\x01"
+			) {
+				$v4 = inet_ntop($suffix);
+
+				return !is_string($v4) || self::isBlockedIpv4($v4);
+			}
 		}
 
 		if (strlen($packed) === 4) {
@@ -153,10 +171,7 @@ final class OutboundGuard {
 	 * @return array<int, mixed>
 	 */
 	public function buildCurlOptions(array $validated, array $headers, string $body): array {
-		$pinnedIp = $validated['ips'][0];
-		$resolve  = [sprintf('%s:%d:%s', $validated['host'], $validated['port'], $pinnedIp)];
-
-		return [
+		$options = [
 			CURLOPT_URL            => $validated['url'],
 			CURLOPT_POST           => true,
 			CURLOPT_POSTFIELDS     => $body,
@@ -164,14 +179,29 @@ final class OutboundGuard {
 			CURLOPT_RETURNTRANSFER => false,
 			CURLOPT_FOLLOWLOCATION => false,
 			CURLOPT_MAXREDIRS      => 0,
-			CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS,
-			CURLOPT_REDIR_PROTOCOLS => 0,
+			CURLOPT_PROXY          => '',
 			CURLOPT_SSL_VERIFYPEER => true,
 			CURLOPT_SSL_VERIFYHOST => 2,
 			CURLOPT_CONNECTTIMEOUT => min(5, $this->timeoutSeconds),
 			CURLOPT_TIMEOUT        => $this->timeoutSeconds,
-			CURLOPT_RESOLVE        => $resolve,
 		];
+
+		if (defined('CURLOPT_PROTOCOLS_STR')) {
+			$options[CURLOPT_PROTOCOLS_STR]       = 'https';
+			$options[CURLOPT_REDIR_PROTOCOLS_STR] = '';
+		} elseif (defined('CURLPROTO_HTTPS')) {
+			$options[CURLOPT_PROTOCOLS]       = CURLPROTO_HTTPS;
+			$options[CURLOPT_REDIR_PROTOCOLS] = 0;
+		}
+
+		// Pin DNS resolution for hostnames (not IP literals), bracketing IPv6 addresses.
+		if (filter_var($validated['host'], FILTER_VALIDATE_IP) === false && isset($validated['ips'][0])) {
+			$pinnedIp                  = $validated['ips'][0];
+			$formattedIp               = str_contains($pinnedIp, ':') ? '[' . $pinnedIp . ']' : $pinnedIp;
+			$options[CURLOPT_RESOLVE]  = [sprintf('%s:%d:%s', $validated['host'], $validated['port'], $formattedIp)];
+		}
+
+		return $options;
 	}
 
 	/**

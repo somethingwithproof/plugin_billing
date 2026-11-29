@@ -49,15 +49,30 @@ final class ConnectorPayloadBuilder {
 			throw new BillingException('Unsupported ERP connector type: ' . $connectorType);
 		}
 
-		$snapshot  = self::decodeSnapshot($statement);
-		$lineItems = is_array($snapshot['line_items'] ?? null) ? $snapshot['line_items'] : [];
-		$currency  = strtoupper(self::asString($statement['currency'] ?? 'USD'));
-		$totalMin  = self::asInt($statement['total_amount_minor'] ?? 0);
-		$extRef    = self::asString($account['external_ref'] ?? $account['account_code'] ?? '');
-		$stmtCode  = self::asString($statement['statement_code'] ?? '');
-		$proof     = self::asString($statement['proof_sha256'] ?? '');
-		$startIso  = gmdate('Y-m-d\TH:i:s\Z', self::asInt($statement['period_start'] ?? 0));
-		$endIso    = gmdate('Y-m-d\TH:i:s\Z', self::asInt($statement['period_end'] ?? 0));
+		$snapshot   = self::decodeSnapshot($statement);
+		$contract   = is_array($snapshot['contract'] ?? null) ? $snapshot['contract'] : [];
+		$lineItems  = is_array($snapshot['line_items'] ?? null) ? $snapshot['line_items'] : [];
+		$currency   = strtoupper(self::asString($statement['currency'] ?? 'USD'));
+		$totalMin   = self::asInt($statement['total_amount_minor'] ?? 0);
+		$rawExtRef  = trim(self::asString($account['external_ref'] ?? ''));
+		$extRef     = $rawExtRef !== '' ? $rawExtRef : trim(self::asString($account['account_code'] ?? ''));
+		$stmtCode   = self::asString($statement['statement_code'] ?? '');
+		$proof      = self::asString($statement['proof_sha256'] ?? '');
+		$startIso   = gmdate('Y-m-d\TH:i:s\Z', self::asInt($statement['period_start'] ?? 0));
+		$endIso     = gmdate('Y-m-d\TH:i:s\Z', self::asInt($statement['period_end'] ?? 0));
+		$metricType = strtolower(self::asString($contract['metric_type'] ?? 'bandwidth'));
+		$kbUnitMap  = [
+			'bandwidth' => ['unit' => 'mbps_95th', 'amount' => self::asInt($statement['billable_mbps_x1000'] ?? 0)],
+			'power'     => ['unit' => 'kwh_micro', 'amount' => self::asInt($statement['billable_units'] ?? 0)],
+			'storage'   => ['unit' => 'tib_hours_micro', 'amount' => self::asInt($statement['billable_units'] ?? 0)],
+			'gpu'       => ['unit' => 'gpu_hours_micro', 'amount' => self::asInt($statement['billable_units'] ?? 0)],
+		];
+
+		if ($type === 'killbill' && !isset($kbUnitMap[$metricType])) {
+			throw new BillingException('Unsupported Kill Bill metric_type: ' . $metricType);
+		}
+
+		$kbUsage = $kbUnitMap[$metricType] ?? $kbUnitMap['bandwidth'];
 
 		return match ($type) {
 			'whmcs' => [
@@ -69,7 +84,7 @@ final class ConnectorPayloadBuilder {
 				'items'        => array_map(
 					static fn (array $item): array => [
 						'description' => self::asString($item['description'] ?? 'Transit usage'),
-						'amount'      => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0)),
+						'amount'      => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0), $currency),
 						'taxed'       => false,
 					],
 					self::filterArrayItems($lineItems)
@@ -87,7 +102,7 @@ final class ConnectorPayloadBuilder {
 				'items'        => array_map(
 					static fn (array $item): array => [
 						'description' => self::asString($item['description'] ?? 'Metered usage'),
-						'amount'      => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0)),
+						'amount'      => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0), $currency),
 						'qty'         => 1,
 					],
 					self::filterArrayItems($lineItems)
@@ -105,7 +120,7 @@ final class ConnectorPayloadBuilder {
 						static fn (array $item): array => [
 							'description' => self::asString($item['description'] ?? 'Usage charge'),
 							'qty'         => 1,
-							'amount'      => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0)),
+							'amount'      => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0), $currency),
 						],
 						self::filterArrayItems($lineItems)
 					),
@@ -120,7 +135,7 @@ final class ConnectorPayloadBuilder {
 					static fn (array $item): array => [
 						'label'    => self::asString($item['description'] ?? 'Burstable transit'),
 						'quantity' => 1,
-						'price'    => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0)),
+						'price'    => self::formatDecimalMajor(self::asInt($item['amount_minor'] ?? 0), $currency),
 						'unit'     => 'period',
 					],
 					self::filterArrayItems($lineItems)
@@ -137,11 +152,11 @@ final class ConnectorPayloadBuilder {
 				'trackingId'         => $stmtCode,
 				'unitUsageRecords'   => [
 					[
-						'unitType'     => 'mbps_95th',
+						'unitType'     => $kbUsage['unit'],
 						'usageRecords' => [
 							[
 								'recordDate' => gmdate('Y-m-d', self::asInt($statement['period_end'] ?? time())),
-								'amount'     => self::asInt($statement['billable_mbps_x1000'] ?? 0),
+								'amount'     => $kbUsage['amount'],
 							],
 						],
 					],
@@ -239,6 +254,11 @@ final class ConnectorPayloadBuilder {
 			$minor   = self::asInt($item['amount_minor'] ?? 0);
 			$qtyRaw  = self::asInt($item['quantity_units'] ?? 0);
 			$divisor = max(1, self::asInt($item['unit_divisor'] ?? 1000000));
+			$code    = self::asString($item['code'] ?? '');
+			$pricing = round($qtyRaw / $divisor, 6);
+			$measuredRaw = $code === 'transfer_overage'
+				? self::asInt($statement['total_transfer_bytes'] ?? $qtyRaw)
+				: self::asInt($statement['billable_units'] ?? $qtyRaw);
 
 			$records[] = [
 				'FocusVersion'       => '1.0',
@@ -249,10 +269,11 @@ final class ConnectorPayloadBuilder {
 				'BillingPeriodEnd'   => $endIso,
 				'ChargeCategory'     => 'Usage',
 				'ChargeDescription'  => self::asString($item['description'] ?? 'Usage charge'),
-				'ConsumedQuantity'   => round($qtyRaw / $divisor, 6),
-				'ConsumedUnit'       => self::asString($item['code'] ?? '') === 'transfer_overage' ? 'TB' : $consumedUnit,
-				'BilledCost'         => self::formatDecimalMajor($minor),
-				'ListCost'           => self::formatDecimalMajor($minor),
+				'PricingQuantity'    => $pricing,
+				'ConsumedQuantity'   => round($measuredRaw / $divisor, 6),
+				'ConsumedUnit'       => $code === 'transfer_overage' ? 'TB' : $consumedUnit,
+				'BilledCost'         => self::formatDecimalMajor($minor, $currency),
+				'ListCost'           => self::formatDecimalMajor($minor, $currency),
 				'ResourceId'         => $contractCd,
 				'ServiceCategory'    => $serviceCategory,
 				'ServiceName'        => 'Cacti Metered Billing',
@@ -266,19 +287,46 @@ final class ConnectorPayloadBuilder {
 	}
 
 	/**
-	 * Format integer minor units (100 minor units = 1 major unit) as an exact decimal string
-	 * without floating-point arithmetic.
+	 * Return ISO 4217 minor-unit decimal places for a currency code (0, 2, or 3).
+	 *
+	 * @param string $currency Uppercase 3-letter ISO 4217 code.
+	 * @return int Decimal exponent (0, 2, or 3).
+	 */
+	public static function currencyDecimals(string $currency): int {
+		$code = strtoupper(trim($currency));
+
+		if (in_array($code, ['BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'], true)) {
+			return 0;
+		}
+
+		if (in_array($code, ['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'], true)) {
+			return 3;
+		}
+
+		return 2;
+	}
+
+	/**
+	 * Format integer minor units as an exact decimal string using the currency's ISO 4217
+	 * minor-unit exponent without floating-point arithmetic or PHP_INT_MIN abs() overflow.
 	 *
 	 * @param int $minor Minor-unit integer amount.
-	 * @return string Exact decimal string (for example, 12345 -> "123.45").
+	 * @param string $currency ISO 4217 currency code (default USD, 2 decimals).
+	 * @return string Exact decimal string (for example, 12345 USD -> "123.45", 500 JPY -> "500").
 	 */
-	public static function formatDecimalMajor(int $minor): string {
-		$sign  = $minor < 0 ? '-' : '';
-		$abs   = abs($minor);
-		$whole = intdiv($abs, 100);
-		$cents = $abs % 100;
+	public static function formatDecimalMajor(int $minor, string $currency = 'USD'): string {
+		$decimals = self::currencyDecimals($currency);
 
-		return sprintf('%s%d.%02d', $sign, $whole, $cents);
+		if ($decimals === 0) {
+			return (string) $minor;
+		}
+
+		$scale = $decimals === 3 ? 1000 : 100;
+		$sign  = $minor < 0 ? '-' : '';
+		$whole = abs(intdiv($minor, $scale));
+		$frac  = abs($minor % $scale);
+
+		return sprintf('%s%d.%0' . $decimals . 'd', $sign, $whole, $frac);
 	}
 
 	/**

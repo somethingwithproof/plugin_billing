@@ -81,10 +81,14 @@ final class BillingRepository {
 
 		if ($existing !== null) {
 			$id = self::asInt($existing['id'] ?? 0);
-			$this->db->execute(
+			$ok = $this->db->execute(
 				'UPDATE plugin_billing_account SET name = ?, external_ref = ?, currency = ?, status = ?, connector_type = ?, webhook_url = ?, secret_ciphertext = ?, updated_at = ? WHERE id = ?',
 				[$name, $extRef, $currency, $status, $connector, $webhook, $secret !== '' ? $secret : self::asString($existing['secret_ciphertext'] ?? ''), $now, $id]
 			);
+
+			if (!$ok) {
+				throw new BillingException('Failed to update billing account ' . $code);
+			}
 
 			return $id;
 		}
@@ -212,10 +216,14 @@ final class BillingRepository {
 
 		if ($existing !== null) {
 			$id = self::asInt($existing['id'] ?? 0);
-			$this->db->execute(
+			$ok = $this->db->execute(
 				'UPDATE plugin_billing_contract SET account_id = ?, name = ?, metric_type = ?, direction_mode = ?, percentile = ?, drop_rounding = ?, gap_policy = ?, tariff_model = ?, commit_units = ?, unit_divisor = ?, base_fee_minor = ?, overage_rate_minor = ?, tiers_json = ?, tb_cap_bytes = ?, tb_overage_rate_minor = ?, currency = ?, starts_at = ?, ends_at = ?, status = ?, updated_at = ? WHERE id = ?',
 				[$accountId, $name, $metricType, $directionMode, $percentile, $dropRounding, $gapPolicy, $tariffModel, $commitUnits, $unitDivisor, $baseFee, $overageRate, $tiersJson, $tbCapBytes, $tbOverageRate, $currency, $startsAt, $endsAt, $status, $now, $id]
 			);
+
+			if (!$ok) {
+				throw new BillingException('Failed to update billing contract ' . $code);
+			}
 
 			return $id;
 		}
@@ -387,10 +395,16 @@ final class BillingRepository {
 			return false;
 		}
 
-		return $this->db->execute(
+		$ok = $this->db->execute(
 			'INSERT INTO plugin_billing_sample (circuit_id, bucket_ts, in_bps, out_bps, resource_units, raw_in_counter, raw_out_counter, quality_flag, ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
 			[$circuitId, $bucketTs, max(0, $inBps), max(0, $outBps), max(0, $resourceUnits), max(0, $rawInCounter), max(0, $rawOutCounter), $qualityFlag, $ingestedAt ?? time()]
 		);
+
+		if (!$ok) {
+			throw new BillingException('Failed to append immutable billing sample.');
+		}
+
+		return true;
 	}
 
 	/**
@@ -576,10 +590,14 @@ final class BillingRepository {
 		string $responseDigest,
 		string $errorMessage = '',
 	): int {
-		$this->db->execute(
+		$ok = $this->db->execute(
 			'INSERT INTO plugin_billing_export_log (statement_id, connector_type, target_url, status, http_status, attempts, response_digest, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
 			[$statementId, $connectorType, $targetUrl, $status, $httpStatus, max(1, $attempts), $responseDigest, substr($errorMessage, 0, 512), time()]
 		);
+
+		if (!$ok) {
+			throw new BillingException('Failed to record ERP export audit log entry.');
+		}
 
 		return $this->db->lastInsertId();
 	}

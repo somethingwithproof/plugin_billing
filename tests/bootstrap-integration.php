@@ -17,7 +17,8 @@
  * more details.
  */
 
-$cactiRoot = rtrim((string) getenv('CACTI_PATH'), '/');
+$rawCactiRoot = rtrim((string) getenv('CACTI_PATH'), '/');
+$cactiRoot    = $rawCactiRoot !== '' ? (realpath($rawCactiRoot) ?: '') : '';
 
 if ($cactiRoot === '' || !is_file($cactiRoot . '/include/cli_check.php')) {
 	fwrite(STDERR, "Set CACTI_PATH to a configured Cacti checkout for integration tests.\n");
@@ -26,6 +27,8 @@ if ($cactiRoot === '' || !is_file($cactiRoot . '/include/cli_check.php')) {
 
 $previousCwd = getcwd();
 chdir($cactiRoot);
+
+global $config, $database_type, $database_default, $database_hostname, $database_username, $database_password, $database_port, $database_retries, $database_ssl, $database_ssl_key, $database_ssl_cert, $database_ssl_ca, $database_ssl_capath, $database_ssl_verify_server_cert, $database_persist, $database_sessions, $db_conn, $local_db_cnn_id, $cnn_id, $plugins, $menu, $tabs, $settings, $user_auth_realm_filenames;
 
 $called_by_script_server = true;
 

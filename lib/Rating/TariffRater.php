@@ -85,15 +85,27 @@ final class TariffRater {
 		$baseMinor     = self::scaleMinorUnits($baseFeeMinor, $activeSeconds, $periodSeconds);
 
 		// Burstable overage above commit.
-		$overageUnits = max(0, $percentileResult->billableValue - $commitUnits);
-		$overageMinor = 0;
+		$overageUnits        = max(0, $percentileResult->billableValue - $commitUnits);
+		$overageMinor        = 0;
+		$effectiveOverageRate = $overageRate;
+		$tierBreakdown       = [];
 
 		if ($overageUnits > 0) {
-			$overageMinor = match ($tariffModel) {
-				'stepped' => self::rateStepped($overageUnits, $unitDivisor, $tiers, $overageRate),
-				'volume'  => self::rateVolume($overageUnits, $unitDivisor, $tiers, $overageRate),
-				default   => self::scaleMinorUnits($overageRate, $overageUnits, $unitDivisor),
-			};
+			if ($tariffModel === 'stepped') {
+				$stepped       = self::rateSteppedDetailed($overageUnits, $unitDivisor, $tiers, $overageRate);
+				$overageMinor  = $stepped['amount_minor'];
+				$tierBreakdown = $stepped['tiers'];
+
+				if (count($tierBreakdown) === 1) {
+					$effectiveOverageRate = $tierBreakdown[0]['unit_rate_minor'];
+				}
+			} elseif ($tariffModel === 'volume') {
+				$volume               = self::rateVolumeDetailed($overageUnits, $unitDivisor, $tiers, $overageRate);
+				$overageMinor         = $volume['amount_minor'];
+				$effectiveOverageRate = $volume['unit_rate_minor'];
+			} else {
+				$overageMinor = self::scaleMinorUnits($overageRate, $overageUnits, $unitDivisor);
+			}
 		}
 
 		// Optional TB data-transfer cap overage.
@@ -119,14 +131,20 @@ final class TariffRater {
 		}
 
 		if ($overageUnits > 0) {
-			$lineItems[] = [
+			$overageItem = [
 				'code'            => 'burst_overage',
 				'description'     => sprintf('Burstable overage (%s tariff)', $tariffModel),
 				'quantity_units'  => $overageUnits,
 				'unit_divisor'    => $unitDivisor,
-				'unit_rate_minor' => $overageRate,
+				'unit_rate_minor' => $effectiveOverageRate,
 				'amount_minor'    => $overageMinor,
 			];
+
+			if ($tierBreakdown !== []) {
+				$overageItem['tier_breakdown'] = $tierBreakdown;
+			}
+
+			$lineItems[] = $overageItem;
 		}
 
 		if ($excessTransferBytes > 0) {
@@ -173,76 +191,185 @@ final class TariffRater {
 			return 0;
 		}
 
+		if ($rateMinor === PHP_INT_MIN) {
+			throw new BillingException('Minor-unit rate out of supported integer range.');
+		}
+
 		$sign      = $rateMinor < 0 ? -1 : 1;
 		$absRate   = abs($rateMinor);
 		$whole     = intdiv($quantity, $divisor);
 		$remainder = $quantity % $divisor;
 
-		// Split remainder * absRate safely even when both are large.
-		if ($remainder > 0 && $absRate > intdiv(PHP_INT_MAX - $divisor, $remainder)) {
-			// Divide both sides by GCD to keep intermediate product well within 64-bit signed int.
-			$g     = self::gcd($remainder, $divisor);
-			$rNorm = intdiv($remainder, $g);
-			$dNorm = intdiv($divisor, $g);
-			$frac  = intdiv($rNorm * $absRate + intdiv($dNorm, 2), $dNorm);
-		} else {
-			$frac = intdiv($remainder * $absRate + intdiv($divisor, 2), $divisor);
+		if ($whole > 0 && $absRate > intdiv(PHP_INT_MAX, $whole)) {
+			throw new BillingException('Scaled minor-unit amount exceeds supported 64-bit integer range.');
 		}
 
-		return $sign * (($whole * $absRate) + $frac);
+		$wholePart = $whole * $absRate;
+		$frac      = 0;
+
+		if ($remainder > 0) {
+			if ($absRate <= intdiv(PHP_INT_MAX - $divisor, $remainder)) {
+				$frac = intdiv($remainder * $absRate + intdiv($divisor, 2), $divisor);
+			} else {
+				// Exact binary long-division of (remainder * absRate + floor(divisor/2)) / divisor without overflow.
+				$frac = self::mulDivHalfUp($remainder, $absRate, $divisor);
+			}
+		}
+
+		if ($frac > PHP_INT_MAX - $wholePart) {
+			throw new BillingException('Scaled minor-unit amount exceeds supported 64-bit integer range.');
+		}
+
+		return $sign * ($wholePart + $frac);
 	}
 
 	/**
-	 * Rate graduated stepped tiers where each bracket applies only to units inside that bracket.
+	 * Exact overflow-safe integer computation of floor((a * b + floor(d / 2)) / d) for positive a, b, d
+	 * using base-2^30 decomposition and exact integer division (zero float drift, works when gcd(a, d) = 1).
+	 *
+	 * @param int $a First positive integer factor.
+	 * @param int $b Second positive integer factor.
+	 * @param int $d Positive integer divisor.
+	 * @return int Exact rounded quotient.
+	 */
+	private static function mulDivHalfUp(int $a, int $b, int $d): int {
+		$g = self::gcd($a, $d);
+		$a = intdiv($a, $g);
+		$d = intdiv($d, $g);
+
+		$g2 = self::gcd($b, $d);
+		$b  = intdiv($b, $g2);
+		$d  = intdiv($d, $g2);
+
+		if ($a <= intdiv(PHP_INT_MAX - $d, $b)) {
+			return intdiv($a * $b + intdiv($d, 2), $d);
+		}
+
+		// Accumulate (a * b) via Egyptian binary doubling modulo d: tracks exact (quotient, remainder).
+		$qTotal = 0;
+		$rTotal = intdiv($d, 2);
+		$curQ   = intdiv($b, $d);
+		$curR   = $b % $d;
+		$mult   = $a;
+
+		while ($mult > 0) {
+			if (($mult & 1) === 1) {
+				if ($curQ > PHP_INT_MAX - $qTotal) {
+					throw new BillingException('Scaled minor-unit amount exceeds supported 64-bit integer range.');
+				}
+
+				$qTotal += $curQ;
+				$rSum    = $rTotal + $curR;
+
+				if ($rSum >= $d || $rSum < 0) {
+					// Handle unsigned wrap or >= d safely.
+					$carry   = 1;
+					$rTotal  = ($rTotal - $d) + $curR;
+
+					if ($qTotal > PHP_INT_MAX - $carry) {
+						throw new BillingException('Scaled minor-unit amount exceeds supported 64-bit integer range.');
+					}
+
+					$qTotal += $carry;
+				} else {
+					$rTotal = $rSum;
+				}
+			}
+
+			$mult >>= 1;
+
+			if ($mult > 0) {
+				if ($curQ > intdiv(PHP_INT_MAX, 2)) {
+					throw new BillingException('Scaled minor-unit amount exceeds supported 64-bit integer range.');
+				}
+
+				$curQ *= 2;
+
+				if ($curR >= $d - $curR) {
+					$curR  = ($curR - $d) + $curR;
+					$curQ += 1;
+				} else {
+					$curR *= 2;
+				}
+			}
+		}
+
+		return $qTotal;
+	}
+
+	/**
+	 * Rate graduated stepped tiers and return total plus per-tier breakdown.
 	 *
 	 * @param int $overageUnits Total overage raw units.
 	 * @param int $unitDivisor Raw units per billing unit.
 	 * @param list<TariffTier> $tiers Sorted tier brackets.
 	 * @param int $fallbackRate Fallback minor-unit rate when no tiers are configured.
-	 * @return int
+	 * @return array{amount_minor: int, tiers: list<array{quantity_units: int, unit_rate_minor: int, amount_minor: int}>}
 	 */
-	private static function rateStepped(int $overageUnits, int $unitDivisor, array $tiers, int $fallbackRate): int {
+	private static function rateSteppedDetailed(int $overageUnits, int $unitDivisor, array $tiers, int $fallbackRate): array {
 		if ($tiers === []) {
-			return self::scaleMinorUnits($fallbackRate, $overageUnits, $unitDivisor);
+			$amt = self::scaleMinorUnits($fallbackRate, $overageUnits, $unitDivisor);
+
+			return [
+				'amount_minor' => $amt,
+				'tiers'        => [['quantity_units' => $overageUnits, 'unit_rate_minor' => $fallbackRate, 'amount_minor' => $amt]],
+			];
 		}
 
 		$totalMinor = 0;
 		$prevBound  = 0;
+		$breakdown  = [];
 
 		foreach ($tiers as $tier) {
 			if ($overageUnits <= $prevBound) {
 				break;
 			}
 
-			$upper       = $tier->upToUnits ?? $overageUnits;
-			$sliceUnits  = min($overageUnits, $upper) - $prevBound;
+			$upper      = $tier->upToUnits ?? $overageUnits;
+			$sliceUnits = min($overageUnits, $upper) - $prevBound;
 
 			if ($sliceUnits > 0) {
-				$totalMinor += self::scaleMinorUnits($tier->rateMinor, $sliceUnits, $unitDivisor);
+				$sliceAmt    = self::scaleMinorUnits($tier->rateMinor, $sliceUnits, $unitDivisor);
+				$totalMinor += $sliceAmt;
 				$prevBound   = min($overageUnits, $upper);
+				$breakdown[] = [
+					'quantity_units'  => $sliceUnits,
+					'unit_rate_minor' => $tier->rateMinor,
+					'amount_minor'    => $sliceAmt,
+				];
 			}
 		}
 
 		if ($overageUnits > $prevBound) {
 			$lastRate    = $tiers[count($tiers) - 1]->rateMinor;
-			$totalMinor += self::scaleMinorUnits($lastRate, $overageUnits - $prevBound, $unitDivisor);
+			$remUnits    = $overageUnits - $prevBound;
+			$remAmt      = self::scaleMinorUnits($lastRate, $remUnits, $unitDivisor);
+			$totalMinor += $remAmt;
+			$breakdown[] = [
+				'quantity_units'  => $remUnits,
+				'unit_rate_minor' => $lastRate,
+				'amount_minor'    => $remAmt,
+			];
 		}
 
-		return $totalMinor;
+		return ['amount_minor' => $totalMinor, 'tiers' => $breakdown];
 	}
 
 	/**
-	 * Rate volume (all-units) tiers where total overage selects one rate applied to all overage units.
+	 * Rate volume (all-units) tiers and return both the billed minor amount and selected tier rate.
 	 *
 	 * @param int $overageUnits Total overage raw units.
 	 * @param int $unitDivisor Raw units per billing unit.
 	 * @param list<TariffTier> $tiers Sorted tier brackets.
 	 * @param int $fallbackRate Fallback minor-unit rate when no tiers are configured.
-	 * @return int
+	 * @return array{amount_minor: int, unit_rate_minor: int}
 	 */
-	private static function rateVolume(int $overageUnits, int $unitDivisor, array $tiers, int $fallbackRate): int {
+	private static function rateVolumeDetailed(int $overageUnits, int $unitDivisor, array $tiers, int $fallbackRate): array {
 		if ($tiers === []) {
-			return self::scaleMinorUnits($fallbackRate, $overageUnits, $unitDivisor);
+			return [
+				'amount_minor'    => self::scaleMinorUnits($fallbackRate, $overageUnits, $unitDivisor),
+				'unit_rate_minor' => $fallbackRate,
+			];
 		}
 
 		$selectedRate = $tiers[count($tiers) - 1]->rateMinor;
@@ -255,7 +382,10 @@ final class TariffRater {
 			}
 		}
 
-		return self::scaleMinorUnits($selectedRate, $overageUnits, $unitDivisor);
+		return [
+			'amount_minor'    => self::scaleMinorUnits($selectedRate, $overageUnits, $unitDivisor),
+			'unit_rate_minor' => $selectedRate,
+		];
 	}
 
 	/**

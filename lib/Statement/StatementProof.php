@@ -61,6 +61,8 @@ final class StatementProof {
 			'total_amount_minor'    => self::asInt($header['total_amount_minor'] ?? 0),
 			'sample_count'          => self::asInt($header['sample_count'] ?? 0),
 			'dropped_count'         => self::asInt($header['dropped_count'] ?? 0),
+			'finalized_at'          => self::asInt($header['finalized_at'] ?? 0),
+			'finalized_by'          => self::asString($header['finalized_by'] ?? ''),
 		];
 
 		hash_update($ctx, self::encodeCanonical($canonicalHeader) . "\n");
@@ -96,7 +98,7 @@ final class StatementProof {
 	public static function verify(array $statementRow): array {
 		$stored = strtolower(trim(self::asString($statementRow['proof_sha256'] ?? '')));
 
-		if (strlen($stored) !== 64 || !ctype_xdigit($stored)) {
+		if (preg_match('/^[0-9a-f]{64}$/', $stored) !== 1) {
 			return [
 				'valid'           => false,
 				'expected_digest' => '',
@@ -114,6 +116,19 @@ final class StatementProof {
 				'expected_digest' => '',
 				'stored_digest'   => $stored,
 				'reason'          => 'Stored snapshot_json could not be decoded.',
+			];
+		}
+
+		if (
+			!is_array($snapshot['contract'] ?? null)
+			|| !is_array($snapshot['line_items'] ?? null)
+			|| !is_array($snapshot['dropped_peaks'] ?? null)
+		) {
+			return [
+				'valid'           => false,
+				'expected_digest' => '',
+				'stored_digest'   => $stored,
+				'reason'          => 'Stored snapshot_json is missing required contract, line_items, or dropped_peaks sections.',
 			];
 		}
 

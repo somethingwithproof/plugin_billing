@@ -344,6 +344,27 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$this->assertTrue($goodApply['ok']);
 		$this->assertSame('JPY', $live->defaultCurrency);
 
+		// CasC plan/apply validate merged cross-field warning/critical thresholds.
+		$badMergedPlan = ($desc['plan'])(['billing_burst_warning_pct' => 95], []);
+		$this->assertSame('error', $badMergedPlan[0]['operation']);
+		$badMergedApply = ($desc['apply'])(['billing_burst_warning_pct' => 95], 'hash', []);
+		$this->assertFalse($badMergedApply['ok']);
+
+		// ConfigSchema rejects non-finite floats and treats int/float equivalent values as no-op in plan().
+		$this->assertNotEmpty(ConfigSchema::validate([
+			'billing_default_percentile' => INF,
+			'billing_spike_multiplier'   => NAN,
+		]));
+		$noOpPlan = ConfigSchema::plan(
+			Settings::fromRow([])->toConfigArray(),
+			['billing_default_percentile' => 95]
+		);
+		$this->assertSame([], $noOpPlan['actions']);
+
+		// Empty string for billing_uninstall_keep_tables parses as false; missing key defaults to true.
+		$this->assertFalse(Settings::fromRow(['billing_uninstall_keep_tables' => ''])->uninstallKeepTables);
+		$this->assertTrue(Settings::fromRow([])->uninstallKeepTables);
+
 		// ApiResources get() for missing records returns null.
 		$resources = ApiResources::build(static fn (): BillingRepository => $repo);
 		$this->assertNull(($resources[0]['handlers']['get'])('NO-SUCH'));
@@ -408,6 +429,23 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		);
 		$this->assertSame(1, $runner->run(['rate', '--contract=NOPE', '--start=100', '--end=200'])['exitCode']);
 		$this->assertSame(1, $runner->run(['validate', '--file=/nonexistent/cfg.json'])['exitCode']);
+
+		// ISO timestamp without timezone offset parses consistently as UTC regardless of default timezone.
+		$tzAcct = $repo->upsertAccount(['account_code' => 'TZ-1', 'name' => 'TZ Test', 'currency' => 'USD']);
+		$repo->upsertContract(['account_id' => $tzAcct, 'contract_code' => 'TZ-CTR', 'name' => 'TZ Contract', 'currency' => 'USD']);
+		$prevTz = date_default_timezone_get();
+		date_default_timezone_set('America/New_York');
+
+		try {
+			$isoRate = $runner->run(['rate', '--contract=TZ-CTR', '--start=2025-01-01T00:00:00', '--end=2025-01-01T01:00:00']);
+			$this->assertSame(0, $isoRate['exitCode']);
+			$isoDecoded = json_decode($isoRate['stdout'], true);
+			$this->assertIsArray($isoDecoded);
+			$this->assertSame(1735689600, $isoDecoded['period_start']);
+			$this->assertSame(1735693200, $isoDecoded['period_end']);
+		} finally {
+			date_default_timezone_set($prevTz);
+		}
 
 		// Exception branches.
 		foreach ([

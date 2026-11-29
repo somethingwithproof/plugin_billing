@@ -21,6 +21,8 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Billing\Rating;
 
+use Somethingwithproof\Billing\Ledger\BillingException;
+
 /**
  * Mid-cycle burst budget forecaster projecting 95th-percentile overage risk by
  * tracking consumed vs. remaining allowable peak slots (for example, 432
@@ -79,6 +81,14 @@ final class BurstForecaster {
 		array $maintWindows = [],
 		int $stepSeconds = PercentileCalculator::STEP_SECONDS,
 	): array {
+		if ($stepSeconds <= 0) {
+			throw new BillingException('Bucket step seconds must be positive.');
+		}
+
+		if ($periodEnd <= $periodStart) {
+			throw new BillingException('Billing period_end must be strictly greater than period_start.');
+		}
+
 		$percentile    = is_numeric($contract['percentile'] ?? null) ? (float) $contract['percentile'] : 95.0;
 		$dropRounding  = is_string($contract['drop_rounding'] ?? null) ? $contract['drop_rounding'] : 'floor';
 		$directionMode = is_string($contract['direction_mode'] ?? null) ? $contract['direction_mode'] : 'max_in_out';
@@ -86,19 +96,31 @@ final class BurstForecaster {
 		$commitUnits   = is_numeric($contract['commit_units'] ?? null) ? max(0, (int) $contract['commit_units']) : 0;
 		$currency      = is_string($contract['currency'] ?? null) ? strtoupper($contract['currency']) : 'USD';
 		$contractCode  = is_string($contract['contract_code'] ?? null) ? $contract['contract_code'] : '';
+		$contractStart = is_numeric($contract['starts_at'] ?? null) ? (int) $contract['starts_at'] : 0;
+		$contractEnd   = is_numeric($contract['ends_at'] ?? null) ? (int) $contract['ends_at'] : 0;
 
-		$totalPeriodSlots = max(1, intdiv(max(0, $periodEnd - $periodStart), $stepSeconds));
-		$burstBudgetSlots = PercentileCalculator::calculateDropCount($totalPeriodSlots, $percentile, $dropRounding);
+		$effStart = $contractStart > 0 ? max($periodStart, $contractStart) : $periodStart;
+		$effEnd   = $contractEnd > 0 ? min($periodEnd, $contractEnd) : $periodEnd;
 
-		// Aggregate aligned samples up to $asOfTs to count slots above commit.
-		$effectiveEnd = min($periodEnd, max($periodStart + $stepSeconds, $asOfTs));
-		$aggregated   = [];
+		// Filter samples strictly to observations at or before $asOfTs within the active contract interval.
+		$observedEnd     = min($effEnd, max($effStart, $asOfTs));
+		$observedSamples = [];
+		$aggregated      = [];
 
-		foreach ($circuitSamples as $samples) {
+		foreach ($circuitSamples as $circuitId => $samples) {
+			$filtered = [];
+
 			foreach ($samples as $sample) {
-				$ts = intdiv($sample['bucket_ts'], $stepSeconds) * $stepSeconds;
+				$rawTs = $sample['bucket_ts'];
+				$ts    = ($rawTs % $stepSeconds === 0) ? $rawTs : intdiv($rawTs, $stepSeconds) * $stepSeconds;
 
-				if ($ts < $periodStart || $ts >= $effectiveEnd) {
+				if ($ts < $effStart || $ts >= $observedEnd) {
+					continue;
+				}
+
+				$filtered[] = $sample;
+
+				if (($sample['quality_flag'] ?? 'ok') === 'maint' || self::inMaintenance($ts, $maintWindows)) {
 					continue;
 				}
 
@@ -110,34 +132,14 @@ final class BurstForecaster {
 				$aggregated[$ts]['out'] += max(0, $sample['out_bps']);
 				$aggregated[$ts]['res'] += max(0, $sample['resource_units'] ?? 0);
 			}
+
+			$observedSamples[$circuitId] = $filtered;
 		}
 
-		$consumedBurstSlots = 0;
-
-		foreach ($aggregated as $bucket) {
-			$val = $metricType === 'bandwidth'
-				? match ($directionMode) {
-					'sum_in_out' => $bucket['in'] + $bucket['out'],
-					'in_only'    => $bucket['in'],
-					'out_only'   => $bucket['out'],
-					default      => max($bucket['in'], $bucket['out']),
-				}
-				: $bucket['res'];
-
-			if ($val > $commitUnits) {
-				$consumedBurstSlots++;
-			}
-		}
-
-		$remainingSlots = max(0, $burstBudgetSlots - $consumedBurstSlots);
-		$consumedPct    = $burstBudgetSlots > 0
-			? round(($consumedBurstSlots / $burstBudgetSlots) * 100.0, 2)
-			: ($consumedBurstSlots > 0 ? 100.0 : 0.0);
-
-		// Evaluate current Nth-percentile against the full billing period (zero-filling future slots)
-		// so projected_overage reflects guaranteed overage already locked in once burst budget is exceeded.
+		// Evaluate current Nth-percentile over the active contract interval (zero-filling future slots
+		// and excluding maintenance slots) so budget denominator and locked-in overage match rating exactly.
 		$currentResult = $this->calculator->compute(
-			$circuitSamples,
+			$observedSamples,
 			$periodStart,
 			$periodEnd,
 			$percentile,
@@ -146,11 +148,53 @@ final class BurstForecaster {
 			'zero_fill',
 			$maintWindows,
 			[],
-			0,
-			0,
+			$contractStart,
+			$contractEnd,
 			$metricType,
 			$stepSeconds
 		);
+
+		$totalPeriodSlots = $currentResult->effectiveSamples;
+		$burstBudgetSlots = $currentResult->droppedCount;
+
+		if ($metricType === 'bandwidth' && $directionMode === 'separate_in_out') {
+			$consumedIn  = 0;
+			$consumedOut = 0;
+
+			foreach ($aggregated as $bucket) {
+				if ($bucket['in'] > $commitUnits) {
+					$consumedIn++;
+				}
+
+				if ($bucket['out'] > $commitUnits) {
+					$consumedOut++;
+				}
+			}
+
+			$consumedBurstSlots = max($consumedIn, $consumedOut);
+		} else {
+			$consumedBurstSlots = 0;
+
+			foreach ($aggregated as $bucket) {
+				$val = $metricType === 'bandwidth'
+					? match ($directionMode) {
+						'sum_in_out' => $bucket['in'] + $bucket['out'],
+						'in_only'    => $bucket['in'],
+						'out_only'   => $bucket['out'],
+						default      => max($bucket['in'], $bucket['out']),
+					}
+					: $bucket['res'];
+
+				if ($val > $commitUnits) {
+					$consumedBurstSlots++;
+				}
+			}
+		}
+
+		$remainingSlots = max(0, $burstBudgetSlots - $consumedBurstSlots);
+		$consumedPct    = $burstBudgetSlots > 0
+			? round(($consumedBurstSlots / $burstBudgetSlots) * 100.0, 2)
+			: ($consumedBurstSlots > 0 ? 100.0 : 0.0);
 
 		$rating      = $this->rater->rate($contract, $currentResult, $periodStart, $periodEnd);
 		$overCommit  = $consumedBurstSlots > $burstBudgetSlots || $currentResult->billableValue > $commitUnits;
@@ -182,5 +226,22 @@ final class BurstForecaster {
 			'projected_overage_minor'  => $rating['overage_amount_minor'],
 			'severity'                 => $severity,
 		];
+	}
+
+	/**
+	 * Test whether a bucket timestamp falls within any maintenance exclusion window [start, end).
+	 *
+	 * @param int $ts Aligned bucket Unix timestamp.
+	 * @param list<array{start: int, end: int}> $maintWindows Maintenance exclusion windows.
+	 * @return bool
+	 */
+	private static function inMaintenance(int $ts, array $maintWindows): bool {
+		foreach ($maintWindows as $window) {
+			if ($window['end'] > $window['start'] && $ts >= $window['start'] && $ts < $window['end']) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 }

@@ -82,7 +82,12 @@ final class CascProvider {
 				return ConfigSchema::validate($desired);
 			},
 			'plan'          => static function (array $desired, array $options = []) use ($settingsProvider): array {
-				$errors = ConfigSchema::validate($desired);
+				$current = $settingsProvider()->toConfigArray();
+				$errors  = ConfigSchema::validate($desired);
+
+				if ($errors === []) {
+					$errors = ConfigSchema::validate(array_merge($current, $desired));
+				}
 
 				if ($errors !== []) {
 					return array_map(
@@ -95,12 +100,17 @@ final class CascProvider {
 					);
 				}
 
-				$plan = ConfigSchema::plan($settingsProvider()->toConfigArray(), $desired);
+				$plan = ConfigSchema::plan($current, $desired);
 
 				return $plan['actions'];
 			},
 			'apply'         => static function (array $desired, string $planHash, array $options = []) use ($settingsProvider, $settingsWriter): array {
-				$errors = ConfigSchema::validate($desired);
+				$current = $settingsProvider()->toConfigArray();
+				$errors  = ConfigSchema::validate($desired);
+
+				if ($errors === []) {
+					$errors = ConfigSchema::validate(array_merge($current, $desired));
+				}
 
 				if ($errors !== []) {
 					return [
@@ -110,7 +120,6 @@ final class CascProvider {
 					];
 				}
 
-				$current = $settingsProvider()->toConfigArray();
 				$next    = Settings::fromRow(array_merge($current, $desired));
 				$written = $settingsWriter($next);
 

@@ -22,7 +22,8 @@ if (PHP_SAPI !== 'cli') {
 	exit(1);
 }
 
-$dir = __DIR__;
+$origCwd = getcwd();
+$dir     = __DIR__;
 chdir($dir . '/../../..');
 
 require('./include/cli_check.php');
@@ -34,7 +35,29 @@ if (billing_refuse_unsupported_php()) {
 
 billing_boot();
 
-$args   = array_slice($argv, 1);
+$args = array_slice($argv, 1);
+
+if (is_string($origCwd) && $origCwd !== '') {
+	$argCount = count($args);
+
+	for ($i = 0; $i < $argCount; $i++) {
+		if (strpos($args[$i], '--file=') === 0) {
+			$path = substr($args[$i], 7);
+
+			if ($path !== '' && $path[0] !== '/') {
+				$args[$i] = '--file=' . $origCwd . '/' . $path;
+			}
+		} elseif ($args[$i] === '--file' && ($i + 1) < $argCount) {
+			$path = $args[$i + 1];
+
+			if ($path !== '' && $path[0] !== '/') {
+				$args[$i + 1] = $origCwd . '/' . $path;
+			}
+
+			$i++;
+		}
+	}
+}
 $runner = new \Somethingwithproof\Billing\Cli\CliRunner(
 	billing_repository(),
 	billing_statement_service(),

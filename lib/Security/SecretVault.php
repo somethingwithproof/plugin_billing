@@ -70,25 +70,55 @@ final class SecretVault {
 	/**
 	 * Load a SecretVault from an external keyfile containing 32 raw bytes or 64 hex chars.
 	 *
+	 * Opens the keyfile once, validates regular-file mode and non-world-accessible POSIX
+	 * permissions on the open handle via fstat(), and reads from that same descriptor.
+	 *
 	 * @param string $keyfilePath Absolute path to keyfile.
+	 * @param bool $enforcePermissions Reject world-accessible keyfiles when true.
 	 * @return self
 	 */
-	public static function fromKeyfile(string $keyfilePath): self {
+	public static function fromKeyfile(string $keyfilePath, bool $enforcePermissions = true): self {
 		$path = trim($keyfilePath);
 
-		if ($path === '' || !str_starts_with($path, '/') || !is_file($path) || !is_readable($path)) {
+		if ($path === '' || !str_starts_with($path, '/')) {
 			throw new BillingException('SecretVault keyfile is missing or unreadable.');
 		}
 
-		$raw = file_get_contents($path);
+		$handle = @fopen($path, 'rb');
 
-		if (!is_string($raw) || $raw === '') {
-			throw new BillingException('SecretVault keyfile is empty.');
+		if (!is_resource($handle)) {
+			throw new BillingException('SecretVault keyfile is missing or unreadable.');
+		}
+
+		try {
+			$stat = fstat($handle);
+
+			if (!is_array($stat) || !isset($stat['mode'])) {
+				throw new BillingException('SecretVault keyfile metadata could not be verified.');
+			}
+
+			$mode = (int) $stat['mode'];
+
+			if (($mode & 0o170000) !== 0o100000) {
+				throw new BillingException('SecretVault keyfile must be a regular file.');
+			}
+
+			if ($enforcePermissions && ($mode & 0o007) !== 0) {
+				throw new BillingException('SecretVault keyfile must not be world-accessible (recommended chmod 0600).');
+			}
+
+			$raw = stream_get_contents($handle, 1024);
+
+			if (!is_string($raw) || $raw === '') {
+				throw new BillingException('SecretVault keyfile is empty.');
+			}
+		} finally {
+			fclose($handle);
 		}
 
 		$trimmed = trim($raw);
 
-		if (strlen($trimmed) === 64 && ctype_xdigit($trimmed)) {
+		if (strlen($trimmed) === 64 && preg_match('/^[0-9a-fA-F]{64}$/', $trimmed) === 1) {
 			$decoded = hex2bin($trimmed);
 
 			if (is_string($decoded) && strlen($decoded) === 32) {

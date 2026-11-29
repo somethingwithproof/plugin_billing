@@ -228,7 +228,7 @@ final class PercentileCalculator {
 			throw new BillingException('Bucket step seconds must be positive.');
 		}
 
-		if ($percentile <= 0.0 || $percentile > 100.0) {
+		if (!is_finite($percentile) || $percentile <= 0.0 || $percentile > 100.0) {
 			throw new BillingException('Percentile must be within (0.0, 100.0].');
 		}
 
@@ -251,8 +251,10 @@ final class PercentileCalculator {
 			return new PercentileResult(0, 0, 0, 0, 0, 0, 0, 0, [], $useFullSort ? 'sort' : 'quickselect');
 		}
 
-		$gridStart       = intdiv($effStart, $stepSeconds) * $stepSeconds;
-		$expectedBuckets = intdiv($effEnd - $gridStart + $stepSeconds - 1, $stepSeconds);
+		$gridStart       = intdiv($effStart + $stepSeconds - 1, $stepSeconds) * $stepSeconds;
+		$expectedBuckets = $gridStart < $effEnd
+			? intdiv($effEnd - $gridStart + $stepSeconds - 1, $stepSeconds)
+			: 0;
 		$mergedMaint     = self::mergeIntervals($maintWindows);
 		$hasMaint        = $mergedMaint !== [];
 		$isBandwidth     = $metricType === 'bandwidth';
@@ -263,8 +265,16 @@ final class PercentileCalculator {
 		/** @var array<int, int> $aggOut */
 		$aggOut = [];
 		/** @var array<int, int> $aggRes */
-		$aggRes        = [];
-		$maintExcluded = 0;
+		$aggRes = [];
+		/** @var array<int, bool> $maintSeenTs */
+		$maintSeenTs = [];
+		/** @var array<int, bool> $sampleMaintOnlyTs */
+		$sampleMaintOnlyTs = [];
+		/** @var array<int, array{start: int, end: int}> $circuitBounds */
+		$circuitBounds = [];
+		/** @var array<int, array<int, array{in: int, out: int, res: int}>> $perCircuitByTs */
+		$perCircuitByTs = [];
+		$needPerCircuit = $gapPolicy === 'carry_forward';
 
 		foreach ($circuitSamples as $circuitId => $samples) {
 			$cFrom  = $circuitWindows[$circuitId]['active_from'] ?? 0;
@@ -276,6 +286,8 @@ final class PercentileCalculator {
 				continue;
 			}
 
+			$circuitBounds[$circuitId] = ['start' => $cStart, 'end' => $cEnd];
+
 			foreach ($samples as $sample) {
 				$rawTs = $sample['bucket_ts'];
 				$ts    = ($rawTs % $stepSeconds === 0) ? $rawTs : intdiv($rawTs, $stepSeconds) * $stepSeconds;
@@ -284,26 +296,51 @@ final class PercentileCalculator {
 					continue;
 				}
 
-				if (($sample['quality_flag'] ?? 'ok') === 'maint' || ($hasMaint && self::inMaintenance($ts, $mergedMaint))) {
-					$maintExcluded++;
+				$isGlobalMaint = $hasMaint && self::inMaintenance($ts, $mergedMaint);
+				$isSampleMaint = ($sample['quality_flag'] ?? 'ok') === 'maint';
+
+				if ($isGlobalMaint || $isSampleMaint) {
+					$maintSeenTs[$ts] = true;
+
+					if ($isSampleMaint) {
+						$sampleMaintOnlyTs[$ts] = true;
+					}
 
 					continue;
 				}
 
 				if ($isBandwidth) {
-					$in  = $sample['in_bps'];
-					$out = $sample['out_bps'];
+					$in  = $sample['in_bps'] > 0 ? $sample['in_bps'] : 0;
+					$out = $sample['out_bps'] > 0 ? $sample['out_bps'] : 0;
 
 					if (isset($aggIn[$ts])) {
-						$aggIn[$ts]  += $in > 0 ? $in : 0;
-						$aggOut[$ts] += $out > 0 ? $out : 0;
+						$aggIn[$ts]  += $in;
+						$aggOut[$ts] += $out;
 					} else {
-						$aggIn[$ts]  = $in > 0 ? $in : 0;
-						$aggOut[$ts] = $out > 0 ? $out : 0;
+						$aggIn[$ts]  = $in;
+						$aggOut[$ts] = $out;
+					}
+
+					if ($needPerCircuit) {
+						$existingCircuit              = $perCircuitByTs[$ts][$circuitId] ?? ['in' => 0, 'out' => 0, 'res' => 0];
+						$perCircuitByTs[$ts][$circuitId] = [
+							'in'  => $existingCircuit['in'] + $in,
+							'out' => $existingCircuit['out'] + $out,
+							'res' => 0,
+						];
 					}
 				} else {
-					$res         = $sample['resource_units'] ?? 0;
-					$aggRes[$ts] = ($aggRes[$ts] ?? 0) + ($res > 0 ? $res : 0);
+					$res         = ($sample['resource_units'] ?? 0) > 0 ? ($sample['resource_units'] ?? 0) : 0;
+					$aggRes[$ts] = ($aggRes[$ts] ?? 0) + $res;
+
+					if ($needPerCircuit) {
+						$existingCircuit              = $perCircuitByTs[$ts][$circuitId] ?? ['in' => 0, 'out' => 0, 'res' => 0];
+						$perCircuitByTs[$ts][$circuitId] = [
+							'in'  => 0,
+							'out' => 0,
+							'res' => $existingCircuit['res'] + $res,
+						];
+					}
 				}
 			}
 		}
@@ -346,29 +383,51 @@ final class PercentileCalculator {
 				}
 			}
 		} else {
-			$lastIn  = 0;
-			$lastOut = 0;
-			$lastRes = 0;
-			$carry   = $gapPolicy === 'carry_forward';
+			$carry = $gapPolicy === 'carry_forward';
+			/** @var array<int, array{in: int, out: int, res: int}> $lastByCircuit */
+			$lastByCircuit = [];
 
 			for ($ts = $gridStart; $ts < $effEnd; $ts += $stepSeconds) {
 				if ($hasMaint && self::inMaintenance($ts, $mergedMaint)) {
-					$maintExcluded++;
+					$maintSeenTs[$ts] = true;
 
+					continue;
+				}
+
+				$hasEligibleSample = $isBandwidth ? isset($aggIn[$ts]) : isset($aggRes[$ts]);
+
+				// Do not let zero_fill or carry_forward resurrect a bucket whose only samples were maintenance-excluded.
+				if (!$hasEligibleSample && isset($sampleMaintOnlyTs[$ts])) {
 					continue;
 				}
 
 				$timestamps[] = $ts;
 
 				if ($isBandwidth) {
-					if (isset($aggIn[$ts])) {
-						$inVal   = $aggIn[$ts];
-						$outVal  = $aggOut[$ts] ?? 0;
-						$lastIn  = $inVal;
-						$lastOut = $outVal;
+					if ($carry) {
+						$inVal  = 0;
+						$outVal = 0;
+
+						foreach ($circuitBounds as $cid => $bounds) {
+							if ($ts < $bounds['start'] || $ts >= $bounds['end']) {
+								continue;
+							}
+
+							if (isset($perCircuitByTs[$ts][$cid])) {
+								$lastByCircuit[$cid] = $perCircuitByTs[$ts][$cid];
+							}
+
+							if (isset($lastByCircuit[$cid])) {
+								$inVal  += $lastByCircuit[$cid]['in'];
+								$outVal += $lastByCircuit[$cid]['out'];
+							}
+						}
+					} elseif (isset($aggIn[$ts])) {
+						$inVal  = $aggIn[$ts];
+						$outVal = $aggOut[$ts] ?? 0;
 					} else {
-						$inVal  = $carry ? $lastIn : 0;
-						$outVal = $carry ? $lastOut : 0;
+						$inVal  = 0;
+						$outVal = 0;
 					}
 
 					$totalTransferBytes += intdiv(($inVal + $outVal) * $stepSeconds, 8);
@@ -386,11 +445,24 @@ final class PercentileCalculator {
 						$values[] = $inVal >= $outVal ? $inVal : $outVal;
 					}
 				} else {
-					if (isset($aggRes[$ts])) {
-						$resVal  = $aggRes[$ts];
-						$lastRes = $resVal;
+					if ($carry) {
+						$resVal = 0;
+
+						foreach ($circuitBounds as $cid => $bounds) {
+							if ($ts < $bounds['start'] || $ts >= $bounds['end']) {
+								continue;
+							}
+
+							if (isset($perCircuitByTs[$ts][$cid])) {
+								$lastByCircuit[$cid] = $perCircuitByTs[$ts][$cid];
+							}
+
+							if (isset($lastByCircuit[$cid])) {
+								$resVal += $lastByCircuit[$cid]['res'];
+							}
+						}
 					} else {
-						$resVal = $carry ? $lastRes : 0;
+						$resVal = $aggRes[$ts] ?? 0;
 					}
 
 					$values[] = $resVal;
@@ -398,6 +470,7 @@ final class PercentileCalculator {
 			}
 		}
 
+		$maintExcluded  = count($maintSeenTs);
 		$effectiveCount = count($timestamps);
 
 		if ($effectiveCount === 0) {

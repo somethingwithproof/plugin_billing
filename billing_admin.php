@@ -42,19 +42,29 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
 
 		try {
 			if ($action === 'save_account') {
-				$webhookUrl = isset_request_var('webhook_url') ? trim((string) get_nfilter_request_var('webhook_url')) : '';
+				$accountCode = isset_request_var('account_code') ? trim((string) get_nfilter_request_var('account_code')) : '';
+				$webhookUrl  = isset_request_var('webhook_url') ? trim((string) get_nfilter_request_var('webhook_url')) : '';
 
 				if ($webhookUrl !== '') {
 					(new \Somethingwithproof\Billing\Security\OutboundGuard())->validateUrl($webhookUrl);
 				}
 
+				$existing   = $accountCode !== '' ? $billing_repo->findAccountByCode($accountCode) : null;
+				$externalRef = isset_request_var('external_ref')
+					? trim((string) get_nfilter_request_var('external_ref'))
+					: ($existing !== null && is_string($existing['external_ref'] ?? null) ? $existing['external_ref'] : '');
+				$status = isset_request_var('status')
+					? strtolower(trim((string) get_nfilter_request_var('status')))
+					: ($existing !== null && is_string($existing['status'] ?? null) ? $existing['status'] : 'active');
+
 				$billing_repo->upsertAccount(array(
-					'account_code'   => isset_request_var('account_code') ? trim((string) get_nfilter_request_var('account_code')) : '',
+					'account_code'   => $accountCode,
 					'name'           => isset_request_var('name') ? trim((string) get_nfilter_request_var('name')) : '',
+					'external_ref'   => $externalRef,
 					'currency'       => isset_request_var('currency') ? strtoupper(trim((string) get_nfilter_request_var('currency'))) : 'USD',
 					'connector_type' => isset_request_var('connector_type') ? strtolower(trim((string) get_nfilter_request_var('connector_type'))) : 'webhook',
 					'webhook_url'    => $webhookUrl,
-					'status'         => 'active',
+					'status'         => $status,
 				));
 				$billing_messages[] = __('Saved billing account.', 'billing');
 			} elseif ($action === 'save_config') {

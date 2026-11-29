@@ -132,6 +132,7 @@ final class WebhookDispatcher {
 		$statementId   = is_numeric($statement['id'] ?? null) ? (int) $statement['id'] : 0;
 		$connectorType = is_string($account['connector_type'] ?? null) ? $account['connector_type'] : 'webhook';
 		$targetUrl     = is_string($account['webhook_url'] ?? null) ? trim($account['webhook_url']) : '';
+		$redactedUrl   = self::redactUrl($targetUrl);
 		$ts            = $timestamp ?? time();
 
 		$payload = $this->payloadBuilder->build($connectorType, $account, $statement);
@@ -149,7 +150,7 @@ final class WebhookDispatcher {
 			$logId = $this->repository->recordExportLog(
 				$statementId,
 				$connectorType,
-				$targetUrl,
+				$redactedUrl,
 				'failed',
 				0,
 				1,
@@ -181,7 +182,7 @@ final class WebhookDispatcher {
 		$logId      = $this->repository->recordExportLog(
 			$statementId,
 			$connectorType,
-			$validated['url'],
+			self::redactUrl($validated['url']),
 			$ok ? 'sent' : 'failed',
 			$httpStatus,
 			1,
@@ -197,6 +198,31 @@ final class WebhookDispatcher {
 			'log_id'      => $logId,
 			'error'       => $response['error'],
 		];
+	}
+
+	/**
+	 * Redact userinfo, query parameters, and fragments from a webhook URL before logging.
+	 *
+	 * @param string $url Raw target URL.
+	 * @return string Safe endpoint identifier (scheme://host[:port]/path).
+	 */
+	public static function redactUrl(string $url): string {
+		$trimmed = trim($url);
+
+		if ($trimmed === '') {
+			return '';
+		}
+
+		$parts = parse_url($trimmed);
+
+		if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+			return '[REDACTED_INVALID_URL]';
+		}
+
+		$port = isset($parts['port']) ? ':' . (int) $parts['port'] : '';
+		$path = is_string($parts['path'] ?? null) ? $parts['path'] : '/';
+
+		return strtolower((string) $parts['scheme']) . '://' . strtolower((string) $parts['host']) . $port . $path;
 	}
 
 	/**
@@ -222,30 +248,43 @@ final class WebhookDispatcher {
 			return ['status' => 0, 'body' => '', 'error' => 'Unable to initialize cURL handle.'];
 		}
 
-		$buffer   = '';
-		$maxBytes = $this->guard->maxResponseBytes;
-		$options  = $this->guard->buildCurlOptions($validated, $headers, $body);
+		$buffer        = '';
+		$totalRead     = 0;
+		$maxBytes      = $this->guard->maxResponseBytes;
+		$hardDrainCap  = max($maxBytes, 1048576);
+		$truncated     = false;
+		$options       = $this->guard->buildCurlOptions($validated, $headers, $body);
 
-		$options[CURLOPT_WRITEFUNCTION] = static function (mixed $handle, string $chunk) use (&$buffer, $maxBytes): int {
-			$len = strlen($chunk);
+		$options[CURLOPT_WRITEFUNCTION] = static function (mixed $handle, string $chunk) use (&$buffer, &$totalRead, &$truncated, $maxBytes, $hardDrainCap): int {
+			$len        = strlen($chunk);
+			$totalRead += $len;
 
-			if (strlen($buffer) + $len > $maxBytes) {
-				$buffer .= substr($chunk, 0, max(0, $maxBytes - strlen($buffer)));
+			if (strlen($buffer) < $maxBytes) {
+				$buffer .= substr($chunk, 0, $maxBytes - strlen($buffer));
+			}
+
+			if ($totalRead > $hardDrainCap) {
+				$truncated = true;
 
 				return 0;
 			}
 
-			$buffer .= $chunk;
-
 			return $len;
 		};
 
-		curl_setopt_array($ch, $options);
+		if (!curl_setopt_array($ch, $options)) {
+			return ['status' => 0, 'body' => '', 'error' => 'Failed to configure cURL options for webhook delivery.'];
+		}
+
 		curl_exec($ch);
 
 		$status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+		$errno  = curl_errno($ch);
 		$err    = curl_error($ch);
-		curl_close($ch);
+
+		if ($truncated && $status >= 200 && $status < 300 && $errno === CURLE_WRITE_ERROR) {
+			$err = '';
+		}
 
 		return [
 			'status' => $status,

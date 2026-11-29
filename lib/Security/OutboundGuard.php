@@ -186,7 +186,7 @@ final class OutboundGuard {
 			CURLOPT_TIMEOUT        => $this->timeoutSeconds,
 		];
 
-		if (defined('CURLOPT_PROTOCOLS_STR')) {
+		if (defined('CURLOPT_PROTOCOLS_STR') && defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
 			$options[CURLOPT_PROTOCOLS_STR]       = 'https';
 			$options[CURLOPT_REDIR_PROTOCOLS_STR] = '';
 		} elseif (defined('CURLPROTO_HTTPS')) {

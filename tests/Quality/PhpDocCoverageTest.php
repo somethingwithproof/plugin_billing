@@ -143,6 +143,7 @@ final class PhpDocCoverageTest extends TestCase {
 			'/plugins/casc/',
 			'/plugins/doctor/',
 			'/plugins/mcp/',
+			'/plugins/rest/',
 			'/plugins/api/',
 			'/plugins/cache/',
 			'/plugins/thold/',

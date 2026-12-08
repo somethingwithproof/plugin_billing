@@ -443,6 +443,52 @@ function billing_page_start(): bool {
 }
 
 /**
+ * Fill recent completed ledger buckets from the central Cacti RRD store.
+ * Unknown or consolidated samples stay absent so the contract gap policy applies.
+ *
+ * @param \Somethingwithproof\Billing\Ledger\BillingRepository $repository Billing ledger.
+ * @param int $now Current Unix timestamp.
+ * @return void
+ */
+function billing_collect_interfaces(\Somethingwithproof\Billing\Ledger\BillingRepository $repository, int $now): void {
+	global $config;
+	if ((int) ($config['poller_id'] ?? 1) !== 1) {
+		return;
+	}
+	$circuits = $repository->meteredInterfaces();
+	if ($circuits === array()) {
+		return;
+	}
+	require_once $config['library_path'] . '/rrd.php';
+	$ingestor = new \Somethingwithproof\Billing\Ledger\SampleIngestor($repository, billing_settings()->spikeMultiplier);
+	$boundary = \Somethingwithproof\Billing\Ledger\SampleIngestor::alignBucket($now);
+	foreach ($circuits as $circuit) {
+		$step = (int) $circuit['rrd_step'];
+		if ($step < 1 || 300 % $step !== 0) {
+			continue;
+		}
+		$id = (int) $circuit['id'];
+		$last = $repository->latestSampleBefore($id, $boundary);
+		$since = max((int) $circuit['active_from'], (int) $circuit['created_at'], $boundary - 86400);
+		if (is_numeric($last['bucket_ts'] ?? null)) {
+			// Re-read recent buckets so a late RRD update can fill a gap.
+			$since = max($since, (int) $last['bucket_ts'] - 300);
+		}
+		$start = \Somethingwithproof\Billing\Ledger\SampleIngestor::alignBucket($since + 299);
+		$until = (int) $circuit['active_until'];
+		$end = $until > 0 ? min($boundary, $until) : $boundary;
+		if ($start + 300 > $end) {
+			continue;
+		}
+		$rrd = \Somethingwithproof\Billing\Ledger\SampleIngestor::fetchNativeInterfaceHistory(
+			$start, $end, $step,
+			static fn (int $from): array => rrdtool_function_fetch((int) $circuit['local_data_id'], $from, $end, $step, true)
+		);
+		$ingestor->ingestInterfaceHistory($id, (int) $circuit['port_speed_bps'], $step, $start, $end, $rrd);
+	}
+}
+
+/**
  * Poller bottom hook: log mid-cycle burst budget threshold alerts without blocking Cacti polling.
  *
  * @return void
@@ -456,6 +502,7 @@ function billing_poller_bottom(): void {
 		$repo       = billing_repository();
 		$forecaster = billing_forecaster();
 		$now        = time();
+		billing_collect_interfaces($repo, $now);
 		$monthStart = (int) gmmktime(0, 0, 0, (int) gmdate('n', $now), 1, (int) gmdate('Y', $now));
 		$monthEnd   = (int) gmmktime(0, 0, 0, (int) gmdate('n', $now) + 1, 1, (int) gmdate('Y', $now));
 

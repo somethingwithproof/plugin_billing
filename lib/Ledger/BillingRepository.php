@@ -349,6 +349,27 @@ final class BillingRepository {
 	}
 
 	/**
+	 * Active bandwidth circuits linked to Cacti's paired interface octet counters.
+	 *
+	 * @return list<array<string,int>>
+	 */
+	public function meteredInterfaces(): array {
+		$circuits = $this->db->fetchAssoc("SELECT c.id, c.local_data_id, c.port_speed_bps,
+			c.created_at, c.active_from, c.active_until, d.rrd_step
+			FROM plugin_billing_circuit AS c
+			JOIN plugin_billing_contract AS k ON k.id = c.contract_id
+			JOIN data_local AS l ON l.id = c.local_data_id AND (c.host_id = 0 OR c.host_id = l.host_id)
+			JOIN data_template_data AS d ON d.local_data_id = l.id
+			WHERE c.status = 'active' AND k.status = 'active' AND k.metric_type = 'bandwidth'
+			AND (SELECT COUNT(DISTINCT r.data_source_name) FROM data_template_rrd AS r
+				WHERE r.local_data_id = l.id AND r.data_source_type_id IN (2, 3)
+				AND r.data_source_name IN ('traffic_in', 'traffic_out')) = 2
+			ORDER BY c.id");
+
+		return array_map(static fn (array $row): array => array_map(self::asInt(...), $row), $circuits);
+	}
+
+	/**
 	 * Fetch a single circuit by ID.
 	 *
 	 * @param int $circuitId Circuit ID.
@@ -401,6 +422,11 @@ final class BillingRepository {
 		);
 
 		if (!$ok) {
+			// Another poller can insert this immutable bucket between the read and write.
+			$winner = $this->db->fetchCell('SELECT id FROM plugin_billing_sample WHERE circuit_id = ? AND bucket_ts = ?', [$circuitId, $bucketTs]);
+			if (is_numeric($winner) && (int) $winner > 0) {
+				return false;
+			}
 			throw new BillingException('Failed to append immutable billing sample.');
 		}
 

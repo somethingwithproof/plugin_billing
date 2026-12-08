@@ -480,7 +480,10 @@ function billing_collect_interfaces(\Somethingwithproof\Billing\Ledger\BillingRe
 		if ($start + 300 > $end) {
 			continue;
 		}
-		$rrd = rrdtool_function_fetch((int) $circuit['local_data_id'], $start - $step, $end, $step, true);
+		$rrd = \Somethingwithproof\Billing\Ledger\SampleIngestor::fetchNativeInterfaceHistory(
+			$start, $end, $step,
+			static fn (int $from): array => rrdtool_function_fetch((int) $circuit['local_data_id'], $from, $end, $step, true)
+		);
 		$ingestor->ingestInterfaceHistory($id, (int) $circuit['port_speed_bps'], $step, $start, $end, $rrd);
 	}
 }

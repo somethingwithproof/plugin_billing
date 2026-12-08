@@ -53,6 +53,26 @@ final class LedgerAndRatingEngineTest extends TestCase {
 		self::assertSame(960, $rows[0]['out_bps']);
 	}
 
+	public function testInterfaceHistoryRecoversTheLongestAvailableNativeWindow(): void {
+		$start = 86400;
+		$end = $start + 86400;
+		$nativeStart = $end - 36000;
+		$requests = [];
+		$fetch = static function (int $from) use ($nativeStart, $end, &$requests): array {
+			$requests[] = $from;
+			$resolution = $from >= $nativeStart ? 60 : 300;
+			$rates = array_fill_keys(range($from, $end, $resolution), 12);
+			return ['data_source_names' => ['traffic_in', 'traffic_out'], 'values' => [$rates, $rates]];
+		};
+		$rrd = SampleIngestor::fetchNativeInterfaceHistory($start, $end, 60, $fetch);
+		self::assertSame($nativeStart, array_key_first($rrd['values'][0]));
+		self::assertLessThanOrEqual(10, count($requests));
+		$requests = [];
+		self::assertSame($rrd, SampleIngestor::fetchNativeInterfaceHistory($nativeStart, $end, 60, $fetch));
+		self::assertSame([$nativeStart], $requests);
+		self::assertSame([], SampleIngestor::fetchNativeInterfaceHistory($start, $nativeStart, 60, $fetch));
+	}
+
 	public function testSampleIngestor64BitWrapSpikeCapAndAppendOnlyImmutability(): void {
 		$repo     = new BillingRepository(PdoDbAdapter::createSqliteMemory());
 		$ingestor = new SampleIngestor($repo, 1.5);

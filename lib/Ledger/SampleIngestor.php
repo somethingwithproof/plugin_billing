@@ -240,6 +240,51 @@ final class SampleIngestor {
 	}
 
 	/**
+	 * Fetch the longest retained native window ending at the requested cutoff.
+	 * RRDtool may return a coarser archive if the requested start predates
+	 * native retention. Search whole ledger buckets to avoid losing usable history.
+	 *
+	 * @param int $start First eligible five-minute bucket start.
+	 * @param int $end Last eligible interval end.
+	 * @param int $step Native RRD step in seconds.
+	 * @param callable(int): array<string,mixed> $fetch Fetch from the supplied bucket start to the fixed end.
+	 * @return array<string,mixed> Native fetch result, or an empty array when unavailable.
+	 */
+	public static function fetchNativeInterfaceHistory(int $start, int $end, int $step, callable $fetch): array {
+		$first = 0;
+		$last = intdiv($end - $start, self::DEFAULT_STEP_SECONDS) - 1;
+		$probe = 0;
+		$best = [];
+		while ($first <= $last) {
+			$rrd = $fetch($start + $probe * self::DEFAULT_STEP_SECONDS);
+			$values = is_array($rrd['values'] ?? null) ? ($rrd['values'][0] ?? null) : null;
+			if (!is_array($values) || $values === []) {
+				break;
+			}
+			if (self::historyStep($values) === $step) {
+				$best = $rrd;
+				$last = $probe - 1;
+			} else {
+				$first = $probe + 1;
+			}
+			$probe = $first + intdiv($last - $first, 2);
+		}
+
+		return $best;
+	}
+
+	/**
+	 * Obtain the spacing between the first two returned RRD timestamps.
+	 *
+	 * @param array<array-key,mixed> $values Values for one data source.
+	 * @return int|null Interval in seconds, or null when spacing is unavailable.
+	 */
+	private static function historyStep(array $values): ?int {
+		$times = array_keys(array_slice($values, 0, 2, true));
+		return count($times) === 2 ? (int) $times[1] - (int) $times[0] : null;
+	}
+
+	/**
 	 * Record completed five-minute intervals from Cacti's interface traffic RRD.
 	 * A sample at time T describes the interval ending at T. Ledger keys mark
 	 * the start. Every native step in both directions must be present.
@@ -264,8 +309,7 @@ final class SampleIngestor {
 
 		// RRDtool can choose a coarser archive when fine-grained history expired.
 		// Its timestamps still align to some five-minute boundaries.
-		$times = array_keys($rrd['values'][$in]);
-		if (count($times) < 2 || (int) $times[1] - (int) $times[0] !== $step) {
+		if (self::historyStep($rrd['values'][$in]) !== $step) {
 			return;
 		}
 

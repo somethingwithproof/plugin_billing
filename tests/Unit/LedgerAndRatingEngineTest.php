@@ -32,6 +32,27 @@ use Somethingwithproof\Billing\Rating\TariffRater;
 use Somethingwithproof\Billing\Rating\TariffTier;
 
 final class LedgerAndRatingEngineTest extends TestCase {
+	public function testInterfaceRrdRequiresCompleteNativeSamplesAndKeepsTheFirstMeasurement(): void {
+		$repo = new BillingRepository(PdoDbAdapter::createSqliteMemory());
+		$account = $repo->upsertAccount(['account_code' => 'R', 'name' => 'Test']);
+		$contract = $repo->upsertContract(['account_id' => $account, 'contract_code' => 'C']);
+		$id = $repo->addCircuit(['contract_id' => $contract, 'label' => 'WAN']);
+		$ingest = new SampleIngestor($repo);
+		$rates = array_fill_keys(range(600, 1200, 60), 120);
+		$rrd = ['data_source_names' => ['traffic_out', 'traffic_in'], 'values' => [$rates, array_map(static fn () => 15, $rates)]];
+		$rrd['values'][1][1020] = 'U';
+		$ingest->ingestInterfaceHistory($id, 0, 60, 600, 1200, $rrd);
+		$rrd['values'][1][720] = 2000;
+		$ingest->ingestInterfaceHistory($id, 0, 60, 600, 1200, $rrd);
+		$coarse = [1200 => 10, 1800 => 10];
+		$ingest->ingestInterfaceHistory($id, 0, 300, 900, 1200, ['data_source_names' => $rrd['data_source_names'], 'values' => [$coarse, $coarse]]);
+		$rows = $repo->fetchSamplesByCircuit([$id], 600, 1200)[$id];
+		self::assertCount(1, $rows);
+		self::assertSame(600, $rows[0]['bucket_ts']);
+		self::assertSame(120, $rows[0]['in_bps']);
+		self::assertSame(960, $rows[0]['out_bps']);
+	}
+
 	public function testSampleIngestor64BitWrapSpikeCapAndAppendOnlyImmutability(): void {
 		$repo     = new BillingRepository(PdoDbAdapter::createSqliteMemory());
 		$ingestor = new SampleIngestor($repo, 1.5);

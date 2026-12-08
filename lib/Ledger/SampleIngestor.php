@@ -240,6 +240,59 @@ final class SampleIngestor {
 	}
 
 	/**
+	 * Record completed five-minute intervals from Cacti's interface traffic RRD.
+	 * A sample at time T describes the interval ending at T. Ledger keys mark
+	 * the start. Every native step in both directions must be present.
+	 *
+	 * @param int $circuitId Linked billing circuit.
+	 * @param int $portSpeed Configured line rate in bits per second.
+	 * @param int $step Native RRD step in seconds.
+	 * @param int $start First eligible ledger bucket start.
+	 * @param int $end End of the last completed interval.
+	 * @param array<string,mixed> $rrd Cacti rrdtool_function_fetch result.
+	 * @return void
+	 */
+	public function ingestInterfaceHistory(int $circuitId, int $portSpeed, int $step, int $start, int $end, array $rrd): void {
+		if ($step <= 0 || self::DEFAULT_STEP_SECONDS % $step !== 0 || !is_array($rrd['data_source_names'] ?? null) || !is_array($rrd['values'] ?? null)) {
+			return;
+		}
+		$in = array_search('traffic_in', $rrd['data_source_names'], true);
+		$out = array_search('traffic_out', $rrd['data_source_names'], true);
+		if ($in === false || $out === false || !is_array($rrd['values'][$in] ?? null) || !is_array($rrd['values'][$out] ?? null)) {
+			return;
+		}
+
+		// RRDtool can choose a coarser archive when fine-grained history expired.
+		// Its timestamps still align to some five-minute boundaries.
+		$times = array_keys($rrd['values'][$in]);
+		if (count($times) < 2 || (int) $times[1] - (int) $times[0] !== $step) {
+			return;
+		}
+
+		$limit = $portSpeed > 0 ? min((float) PHP_INT_MAX, $portSpeed * $this->defaultSpikeMultiplier) : (float) PHP_INT_MAX;
+		for ($bucket = $start; $bucket + self::DEFAULT_STEP_SECONDS <= $end; $bucket += self::DEFAULT_STEP_SECONDS) {
+			$bitsIn = 0.0;
+			$bitsOut = 0.0;
+			for ($time = $bucket + $step; $time <= $bucket + self::DEFAULT_STEP_SECONDS; $time += $step) {
+				$a = $rrd['values'][$in][$time] ?? null;
+				$b = $rrd['values'][$out][$time] ?? null;
+				if (!is_numeric($a) || !is_numeric($b) || !is_finite((float) $a) || !is_finite((float) $b) || $a < 0 || $b < 0) {
+					continue 2;
+				}
+				$bitsIn += (float) $a * (8 * $step / self::DEFAULT_STEP_SECONDS);
+				$bitsOut += (float) $b * (8 * $step / self::DEFAULT_STEP_SECONDS);
+			}
+			$clamped = $bitsIn > $limit || $bitsOut > $limit;
+			$inBps = min($bitsIn, $limit);
+			$outBps = min($bitsOut, $limit);
+			$this->ingestDirectSample($circuitId, $bucket,
+				$inBps >= PHP_INT_MAX ? PHP_INT_MAX : (int) round($inBps),
+				$outBps >= PHP_INT_MAX ? PHP_INT_MAX : (int) round($outBps),
+				0, $clamped ? 'clamped' : 'ok');
+		}
+	}
+
+	/**
 	 * Convert a generic resource measurement (watts, kWh, TiB-hours, GPU-hours) into
 	 * integer micro-units for exact storage and rating.
 	 *

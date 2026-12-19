@@ -21,7 +21,6 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Billing\Tests\Unit;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Billing\Cli\CliRunner;
 use Somethingwithproof\Billing\Config\ConfigSchema;
 use Somethingwithproof\Billing\Connector\ConnectorPayloadBuilder;
@@ -51,8 +50,7 @@ use Somethingwithproof\Billing\Statement\StatementProof;
 use Somethingwithproof\Billing\Statement\StatementService;
 use Somethingwithproof\Billing\Ui\PagesRenderer;
 
-final class EdgeCasesAndCoverageTest extends TestCase {
-	protected function tearDown(): void {
+afterEach(function () {
 		$GLOBALS['__billing_db_mock']        = null;
 		$GLOBALS['__billing_options']        = [];
 		$GLOBALS['__billing_enabled']        = true;
@@ -62,9 +60,9 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$GLOBALS['__billing_realms']         = [];
 		$GLOBALS['__billing_tables']         = [];
 		billing_reset_runtime();
-	}
+	});
 
-	public function testSchemaLifecycleCactiDbAdapterAndSetupHooks(): void {
+it('schema lifecycle cacti db adapter and setup hooks', function () {
 		$state = [
 			'schema_version' => 0,
 			'plugin_version' => '0.0.1',
@@ -150,25 +148,25 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 
 		// Fresh install & upgrade lifecycle.
 		plugin_billing_install();
-		$this->assertCount(6, $GLOBALS['__billing_tables']);
-		$this->assertCount(count(Schema::HOOKS), $GLOBALS['__billing_hooks']);
-		$this->assertCount(count(Pages::realms()), $GLOBALS['__billing_realms']);
-		$this->assertTrue(plugin_billing_check_config());
+		expect($GLOBALS['__billing_tables'])->toHaveCount(6);
+		expect($GLOBALS['__billing_hooks'])->toHaveCount(count(Schema::HOOKS));
+		expect($GLOBALS['__billing_realms'])->toHaveCount(count(Pages::realms()));
+		expect(plugin_billing_check_config())->toBeTrue();
 
 		// Already current shortcut.
 		$state['hooks_count']  = count(Schema::HOOKS);
 		$state['realms_count'] = count(Pages::realms());
-		$this->assertTrue(plugin_billing_upgrade());
+		expect(plugin_billing_upgrade())->toBeTrue();
 
 		// Downgrade refusal.
 		$state['schema_version'] = 99;
 		$schema                  = new Schema(false);
-		$this->assertFalse($schema->migrate());
+		expect($schema->migrate())->toBeFalse();
 
 		// Table creation failure path.
 		$state['schema_version'] = 0;
 		$state['table_exists']   = 0;
-		$this->assertFalse($schema->migrate());
+		expect($schema->migrate())->toBeFalse();
 
 		// Uninstall keep vs forget.
 		$GLOBALS['__billing_options']['billing_uninstall_keep_tables'] = 'on';
@@ -178,19 +176,19 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 
 		// CactiDbAdapter methods.
 		$adapter = new CactiDbAdapter(false);
-		$this->assertTrue($adapter->execute('UPDATE x SET a = ?', [1]));
-		$this->assertSame(3, $adapter->affectedRows());
-		$this->assertSame(42, $adapter->lastInsertId());
-		$this->assertSame(['id' => 1, 'account_code' => 'A1'], $adapter->fetchRow('SELECT * FROM x'));
-		$this->assertCount(1, $adapter->fetchAssoc('SELECT * FROM x'));
-		$this->assertSame(1, $adapter->fetchCell('SELECT 1'));
+		expect($adapter->execute('UPDATE x SET a = ?', [1]))->toBeTrue();
+		expect($adapter->affectedRows())->toBe(3);
+		expect($adapter->lastInsertId())->toBe(42);
+		expect($adapter->fetchRow('SELECT * FROM x'))->toBe(['id' => 1, 'account_code' => 'A1']);
+		expect($adapter->fetchAssoc('SELECT * FROM x'))->toHaveCount(1);
+		expect($adapter->fetchCell('SELECT 1'))->toBe(1);
 
 		// Save settings & Console hooks (updates both CLI and web session settings caches).
 		$GLOBALS['config']['config_options_array'] = ['billing_default_currency' => 'USD'];
 		$_SESSION['sess_config_array']             = ['billing_default_currency' => 'USD'];
-		$this->assertTrue(billing_save_settings(Settings::fromRow(['billing_default_currency' => 'CAD'])));
-		$this->assertSame('CAD', $GLOBALS['config']['config_options_array']['billing_default_currency']);
-		$this->assertSame('CAD', $_SESSION['sess_config_array']['billing_default_currency']);
+		expect(billing_save_settings(Settings::fromRow(['billing_default_currency' => 'CAD'])))->toBeTrue();
+		expect($GLOBALS['config']['config_options_array']['billing_default_currency'])->toBe('CAD');
+		expect($_SESSION['sess_config_array']['billing_default_currency'])->toBe('CAD');
 		$GLOBALS['menu']                   = [];
 		$GLOBALS['tabs']                   = [];
 		$GLOBALS['settings']               = [];
@@ -199,31 +197,31 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		billing_config_arrays();
 		billing_config_settings();
 		$nav = billing_draw_navigation_text([]);
-		$this->assertArrayHasKey('billing_view.php:', $nav);
-		$this->assertArrayHasKey('billing', $GLOBALS['tabs']);
+		expect($nav)->toHaveKey('billing_view.php:');
+		expect($GLOBALS['tabs'])->toHaveKey('billing');
 
 		// Realm permission via group realm and direct realm.
-		$this->assertTrue(McpAbilities::userHasViewRealm(7));
+		expect(McpAbilities::userHasViewRealm(7))->toBeTrue();
 		$state['direct_realm'] = 1;
-		$this->assertTrue(McpAbilities::userHasViewRealm(7));
-		$this->assertFalse(McpAbilities::userHasViewRealm(0));
+		expect(McpAbilities::userHasViewRealm(7))->toBeTrue();
+		expect(McpAbilities::userHasViewRealm(0))->toBeFalse();
 
 		// Page guard when plugin is disabled renders notice cleanly.
 		$GLOBALS['__billing_enabled'] = false;
 		ob_start();
 		$allowed = billing_page_start();
 		$out     = (string) ob_get_clean();
-		$this->assertFalse($allowed);
-		$this->assertStringContainsString('not enabled', $out);
+		expect($allowed)->toBeFalse();
+		expect($out)->toContain('not enabled');
 
 		// Log methods.
 		Log::info('test info');
 		Log::warning('test warn');
 		Log::error('test err');
-		$this->assertNotEmpty($GLOBALS['__billing_log']);
-	}
+		expect($GLOBALS['__billing_log'])->not->toBeEmpty();
+	});
 
-	public function testNonBandwidthMetricsErrorPathsAndPollerPass(): void {
+it('non bandwidth metrics error paths and poller pass', function () {
 		$repo     = new BillingRepository(PdoDbAdapter::createSqliteMemory());
 		$ingestor = new SampleIngestor($repo);
 		$calc     = new PercentileCalculator();
@@ -257,18 +255,18 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 		$resEx   = $calc->compute($samples, $monthStart, $monthStart + (30 * 300), 95.0, 'max_in_out', 'floor', 'exclude', [], [$cid => ['active_from' => $monthStart, 'active_until' => $monthStart + (20 * 300)]], 0, 0, 'power');
 		$resZero = $calc->compute($samples, $monthStart, $monthStart + (30 * 300), 95.0, 'max_in_out', 'floor', 'zero_fill', [], [], 0, 0, 'power');
 		$resCf   = $calc->compute($samples, $monthStart, $monthStart + (30 * 300), 95.0, 'max_in_out', 'floor', 'carry_forward', [], [], 0, 0, 'power');
-		$this->assertSame(20, $resEx->effectiveSamples);
-		$this->assertSame(30, $resZero->effectiveSamples);
-		$this->assertSame(120000, $resCf->billableValue);
+		expect($resEx->effectiveSamples)->toBe(20);
+		expect($resZero->effectiveSamples)->toBe(30);
+		expect($resCf->billableValue)->toBe(120000);
 
 		// Poller bottom runs burst check cleanly.
 		billing_poller_bottom();
-		$this->assertStringContainsString('accounts_active:1', ss_billing_stats());
+		expect(ss_billing_stats())->toContain('accounts_active:1');
 
 		// Upsert existing account and contract updates cleanly.
-		$this->assertSame($acctId, $repo->upsertAccount(['account_code' => 'COLO-1', 'name' => 'Colocation Power Updated', 'currency' => 'EUR']));
-		$this->assertSame($contractId, $repo->upsertContract(['account_id' => $acctId, 'contract_code' => 'PWR-RACK-1', 'name' => 'Rack Power Updated', 'metric_type' => 'power', 'currency' => 'EUR']));
-		$this->assertNotNull($repo->findCircuitById($cid));
+		expect($repo->upsertAccount(['account_code' => 'COLO-1', 'name' => 'Colocation Power Updated', 'currency' => 'EUR']))->toBe($acctId);
+		expect($repo->upsertContract(['account_id' => $acctId, 'contract_code' => 'PWR-RACK-1', 'name' => 'Rack Power Updated', 'metric_type' => 'power', 'currency' => 'EUR']))->toBe($contractId);
+		expect($repo->findCircuitById($cid))->not->toBeNull();
 
 		// TariffTier & TariffRater edge cases (empty tiers fallback, large remainder GCD path, multiple tiers).
 		$tiers = TariffTier::parseList([
@@ -276,32 +274,32 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			['up_to_units' => 500, 'rate_minor' => 200],
 			['up_to_units' => 100, 'rate_minor' => 300],
 		]);
-		$this->assertSame(100, $tiers[0]->upToUnits);
-		$this->assertNull($tiers[2]->upToUnits);
-		$this->assertSame(0, TariffRater::scaleMinorUnits(0, 100, 10));
-		$this->assertSame(-25, TariffRater::scaleMinorUnits(-50, 5, 10));
+		expect($tiers[0]->upToUnits)->toBe(100);
+		expect($tiers[2]->upToUnits)->toBeNull();
+		expect(TariffRater::scaleMinorUnits(0, 100, 10))->toBe(0);
+		expect(TariffRater::scaleMinorUnits(-50, 5, 10))->toBe(-25);
 
 		$rater = new TariffRater();
 		$pct   = new PercentileResult(500, 0, 0, 10, 10, 0, 0, 0, []);
 		$fb    = $rater->rate(['tariff_model' => 'stepped', 'commit_units' => 0, 'unit_divisor' => 100, 'overage_rate_minor' => 20, 'tiers_json' => '[]'], $pct, 100, 200);
-		$this->assertSame(100, $fb['overage_amount_minor']);
+		expect($fb['overage_amount_minor'])->toBe(100);
 		$fbVol = $rater->rate(['tariff_model' => 'volume', 'commit_units' => 0, 'unit_divisor' => 100, 'overage_rate_minor' => 20, 'tiers_json' => '[]'], $pct, 100, 200);
-		$this->assertSame(100, $fbVol['overage_amount_minor']);
-	}
+		expect($fbVol['overage_amount_minor'])->toBe(100);
+	});
 
-	public function testConnectorsIntegrationsAndErrorBranches(): void {
+it('connectors integrations and error branches', function () {
 		$repo     = new BillingRepository(PdoDbAdapter::createSqliteMemory());
 		$guard    = new OutboundGuard(5, 4096, static fn (string $h): array => ['127.0.0.1']);
 		$disp     = new WebhookDispatcher($guard, $repo);
 		$acct     = ['account_code' => 'A1', 'connector_type' => 'webhook', 'webhook_url' => 'https://127.0.0.1/hook'];
 		$stmt     = ['id' => 1, 'statement_code' => 'S1', 'currency' => 'USD', 'total_amount_minor' => 100, 'snapshot_json' => '{"line_items":[]}'];
 		$blocked  = $disp->dispatchStatement($acct, $stmt, 'secret_key_123', 1735700000);
-		$this->assertFalse($blocked['ok']);
-		$this->assertStringContainsString('blocked', $blocked['error']);
+		expect($blocked['ok'])->toBeFalse();
+		expect($blocked['error'])->toContain('blocked');
 
 		// DoctorChecks warning (1 failed export) & critical (missing keyfile) & ok (valid keyfile).
 		$keyfile = tempnam(sys_get_temp_dir(), 'billing_kf_');
-		$this->assertIsString($keyfile);
+		expect($keyfile)->toBeString();
 		file_put_contents($keyfile, random_bytes(32));
 
 		try {
@@ -310,18 +308,18 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 				static fn (): Settings => new Settings(secretKeyfile: $keyfile),
 				'run'
 			);
-			$this->assertSame('warn', $checksOk[1]['status']);
-			$this->assertSame('ok', $checksOk[2]['status']);
+			expect($checksOk[1]['status'])->toBe('warn');
+			expect($checksOk[2]['status'])->toBe('ok');
 
 			$checksMissing = DoctorChecks::buildChecks(
 				static fn (): BillingRepository => $repo,
 				static fn (): Settings => new Settings(secretKeyfile: '/nonexistent/path/key.bin'),
 				'run'
 			);
-			$this->assertSame('fail', $checksMissing[2]['status']);
+			expect($checksMissing[2]['status'])->toBe('fail');
 
 			$vault = SecretVault::fromKeyfile($keyfile);
-			$this->assertSame('hello', $vault->decrypt($vault->encrypt('hello')));
+			expect($vault->decrypt($vault->encrypt('hello')))->toBe('hello');
 		} finally {
 			@unlink($keyfile);
 		}
@@ -339,61 +337,61 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			}
 		);
 		$badPlan = ($desc['plan'])(['unknown_key' => 1], []);
-		$this->assertSame('error', $badPlan[0]['operation']);
+		expect($badPlan[0]['operation'])->toBe('error');
 		$goodPlan = ($desc['plan'])(['billing_default_currency' => 'JPY'], []);
-		$this->assertSame('update', $goodPlan[0]['operation']);
+		expect($goodPlan[0]['operation'])->toBe('update');
 		$badApply = ($desc['apply'])(['unknown_key' => 1], 'hash', []);
-		$this->assertFalse($badApply['ok']);
+		expect($badApply['ok'])->toBeFalse();
 		$goodApply = ($desc['apply'])(['billing_default_currency' => 'JPY'], 'hash', []);
-		$this->assertTrue($goodApply['ok']);
-		$this->assertSame('JPY', $live->defaultCurrency);
+		expect($goodApply['ok'])->toBeTrue();
+		expect($live->defaultCurrency)->toBe('JPY');
 
 		// CasC plan/apply validate merged cross-field warning/critical thresholds.
 		$badMergedPlan = ($desc['plan'])(['billing_burst_warning_pct' => 95], []);
-		$this->assertSame('error', $badMergedPlan[0]['operation']);
+		expect($badMergedPlan[0]['operation'])->toBe('error');
 		$badMergedApply = ($desc['apply'])(['billing_burst_warning_pct' => 95], 'hash', []);
-		$this->assertFalse($badMergedApply['ok']);
+		expect($badMergedApply['ok'])->toBeFalse();
 
 		// ConfigSchema rejects non-finite floats and treats int/float equivalent values as no-op in plan().
-		$this->assertNotEmpty(ConfigSchema::validate([
+		expect(ConfigSchema::validate([
 			'billing_default_percentile' => INF,
 			'billing_spike_multiplier'   => NAN,
-		]));
+		]))->not->toBeEmpty();
 		$noOpPlan = ConfigSchema::plan(
 			Settings::fromRow([])->toConfigArray(),
 			['billing_default_percentile' => 95]
 		);
-		$this->assertSame([], $noOpPlan['actions']);
+		expect($noOpPlan['actions'])->toBe([]);
 
 		// Empty string for billing_uninstall_keep_tables parses as false; missing key defaults to true.
-		$this->assertFalse(Settings::fromRow(['billing_uninstall_keep_tables' => ''])->uninstallKeepTables);
-		$this->assertTrue(Settings::fromRow([])->uninstallKeepTables);
+		expect(Settings::fromRow(['billing_uninstall_keep_tables' => ''])->uninstallKeepTables)->toBeFalse();
+		expect(Settings::fromRow([])->uninstallKeepTables)->toBeTrue();
 
 		// ApiResources get() for missing records returns null.
 		$resources = ApiResources::build(static fn (): BillingRepository => $repo);
-		$this->assertNull(($resources[0]['handlers']['get'])('NO-SUCH'));
-		$this->assertNull(($resources[1]['handlers']['get'])('NO-SUCH'));
-		$this->assertNull(($resources[2]['handlers']['get'])('NO-SUCH'));
+		expect(($resources[0]['handlers']['get'])('NO-SUCH'))->toBeNull();
+		expect(($resources[1]['handlers']['get'])('NO-SUCH'))->toBeNull();
+		expect(($resources[2]['handlers']['get'])('NO-SUCH'))->toBeNull();
 
 		// StatementProof malformed cases.
 		$badDigest = StatementProof::verify(['proof_sha256' => 'short', 'snapshot_json' => '{}']);
-		$this->assertFalse($badDigest['valid']);
+		expect($badDigest['valid'])->toBeFalse();
 		$badSnap = StatementProof::verify(['proof_sha256' => str_repeat('a', 64), 'snapshot_json' => '{not-json']);
-		$this->assertFalse($badSnap['valid']);
+		expect($badSnap['valid'])->toBeFalse();
 		$svc     = new StatementService($repo);
 		$missing = $svc->verifyIntegrityByCode('NO-STMT');
-		$this->assertFalse($missing['valid']);
+		expect($missing['valid'])->toBeFalse();
 
 		// CSV quoting for commas & quotes.
 		$encoded = CsvStatementExporter::encodeRow(['normal', 'a,b', 'say "hi"', '']);
-		$this->assertSame('normal,"a,b","say ""hi""",', $encoded);
+		expect($encoded)->toBe('normal,"a,b","say ""hi""",');
 
 		// PagesRenderer with banners and non-empty rows.
 		$html = PagesRenderer::renderViewDashboard(
 			[['contract_code' => 'C1', 'commit_units' => 100, 'current_percentile_units' => 90, 'consumed_burst_slots' => 5, 'burst_budget_slots' => 432, 'remaining_burst_minutes' => 2135, 'currency' => 'USD', 'projected_overage_minor' => 0, 'severity' => 'ok']],
 			$repo->operationalCounts()
 		);
-		$this->assertStringContainsString('C1', $html);
+		expect($html)->toContain('C1');
 
 		// Settings coercion edge cases.
 		$coerced = Settings::fromRow([
@@ -404,13 +402,13 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			'billing_burst_critical_pct'    => 50,
 			'billing_uninstall_keep_tables' => false,
 		]);
-		$this->assertSame('floor', $coerced->defaultDropRounding);
-		$this->assertSame('exclude', $coerced->defaultGapPolicy);
-		$this->assertSame('USD', $coerced->defaultCurrency);
-		$this->assertFalse($coerced->uninstallKeepTables);
+		expect($coerced->defaultDropRounding)->toBe('floor');
+		expect($coerced->defaultGapPolicy)->toBe('exclude');
+		expect($coerced->defaultCurrency)->toBe('USD');
+		expect($coerced->uninstallKeepTables)->toBeFalse();
 
 		// Validation error checks across SampleIngestor, SecretVault, ConfigSchema, CliRunner.
-		$this->assertNotEmpty(ConfigSchema::validate([
+		expect(ConfigSchema::validate([
 			'billing_default_percentile'    => 10.0,
 			'billing_default_drop_rounding' => 'bad',
 			'billing_default_gap_policy'    => 'bad',
@@ -421,7 +419,7 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			'billing_burst_warning_pct'     => 5,
 			'billing_burst_critical_pct'    => 5,
 			'billing_uninstall_keep_tables' => 'yes',
-		]));
+		]))->not->toBeEmpty();
 
 		$runner = new CliRunner(
 			$repo,
@@ -431,8 +429,8 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 			static fn (): Settings => Settings::fromRow([]),
 			static fn (Settings $s): bool => true
 		);
-		$this->assertSame(1, $runner->run(['rate', '--contract=NOPE', '--start=100', '--end=200'])['exitCode']);
-		$this->assertSame(1, $runner->run(['validate', '--file=/nonexistent/cfg.json'])['exitCode']);
+		expect($runner->run(['rate', '--contract=NOPE', '--start=100', '--end=200'])['exitCode'])->toBe(1);
+		expect($runner->run(['validate', '--file=/nonexistent/cfg.json'])['exitCode'])->toBe(1);
 
 		// ISO timestamp without timezone offset parses consistently as UTC regardless of default timezone.
 		$tzAcct = $repo->upsertAccount(['account_code' => 'TZ-1', 'name' => 'TZ Test', 'currency' => 'USD']);
@@ -442,11 +440,11 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 
 		try {
 			$isoRate = $runner->run(['rate', '--contract=TZ-CTR', '--start=2025-01-01T00:00:00', '--end=2025-01-01T01:00:00']);
-			$this->assertSame(0, $isoRate['exitCode']);
+			expect($isoRate['exitCode'])->toBe(0);
 			$isoDecoded = json_decode($isoRate['stdout'], true);
-			$this->assertIsArray($isoDecoded);
-			$this->assertSame(1735689600, $isoDecoded['period_start']);
-			$this->assertSame(1735693200, $isoDecoded['period_end']);
+			expect($isoDecoded)->toBeArray();
+			expect($isoDecoded['period_start'])->toBe(1735689600);
+			expect($isoDecoded['period_end'])->toBe(1735693200);
 		} finally {
 			date_default_timezone_set($prevTz);
 		}
@@ -476,5 +474,4 @@ final class EdgeCasesAndCoverageTest extends TestCase {
 				$this->addToAssertionCount(1);
 			}
 		}
-	}
-}
+	});

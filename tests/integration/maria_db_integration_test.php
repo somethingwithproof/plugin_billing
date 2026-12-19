@@ -21,23 +21,21 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Billing\Tests\Integration;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Billing\Ledger\SampleIngestor;
 use Somethingwithproof\Billing\Pages;
 use Somethingwithproof\Billing\Schema;
 use Somethingwithproof\Billing\Settings;
 
-final class MariaDbIntegrationTest extends TestCase {
-	public function testSchemaHooksRealmsEndToEndBillingAndIntegrationsOnLiveMariaDb(): void {
+it('schema hooks realms end to end billing and integrations on live maria db', function () {
 		$schema = new Schema(false);
-		$this->assertTrue($schema->isCurrent());
-		$this->assertTrue($schema->hooksRegistered());
+		expect($schema->isCurrent())->toBeTrue();
+		expect($schema->hooksRegistered())->toBeTrue();
 
 		// Repeated upgrade must be idempotent.
-		$this->assertTrue(plugin_billing_upgrade());
+		expect(plugin_billing_upgrade())->toBeTrue();
 
 		$realmCount = (int) db_fetch_cell_prepared('SELECT COUNT(*) FROM plugin_realms WHERE plugin = ?', ['billing']);
-		$this->assertSame(count(Pages::realms()), $realmCount);
+		expect($realmCount)->toBe(count(Pages::realms()));
 
 		billing_reset_runtime();
 		$repo       = billing_repository();
@@ -77,38 +75,38 @@ final class MariaDbIntegrationTest extends TestCase {
 
 		// Re-ingesting an existing bucket must preserve immutability.
 		$dup = $ingestor->ingestDirectSample($c1, $start, 9_999_999_999, 0);
-		$this->assertFalse($dup['inserted']);
+		expect($dup['inserted'])->toBeFalse();
 
 		$stmt = $statements->finalize('CI-LAG-20G', $start, $end, 'ci-runner');
-		$this->assertSame(800_000_000, (int) $stmt['billable_units']);
-		$this->assertSame(295000, (int) $stmt['total_amount_minor']); // 250,000 base + 300 Mbps * 150 = 45,000
+		expect((int) $stmt['billable_units'])->toBe(800_000_000);
+		expect((int) $stmt['total_amount_minor'])->toBe(295000); // 250,000 base + 300 Mbps * 150 = 45,000
 
 		$verified = $statements->verifyIntegrityByCode((string) $stmt['statement_code']);
-		$this->assertTrue($verified['valid']);
+		expect($verified['valid'])->toBeTrue();
 
 		// Settings persistence & ecosystem hooks on live MariaDB.
 		$updated = Settings::fromRow(['billing_default_currency' => 'EUR', 'billing_outbound_timeout' => 15]);
-		$this->assertTrue(billing_save_settings($updated));
-		$this->assertSame('EUR', billing_settings()->defaultCurrency);
+		expect(billing_save_settings($updated))->toBeTrue();
+		expect(billing_settings()->defaultCurrency)->toBe('EUR');
 
 		$checks = billing_doctor_register_checks(['mode' => 'run', 'plugin' => 'billing']);
-		$this->assertCount(3, $checks);
+		expect($checks)->toHaveCount(3);
 
 		foreach ($checks as $check) {
-			$this->assertSame('ok', $check['status']);
+			expect($check['status'])->toBe('ok');
 		}
 
 		$debug = billing_doctor_register_debug_info(['plugin' => 'billing']);
-		$this->assertCount(1, $debug);
-		$this->assertSame('billing.overview', $debug[0]['id']);
+		expect($debug)->toHaveCount(1);
+		expect($debug[0]['id'])->toBe('billing.overview');
 
 		$resources = billing_api_register_resources([]);
-		$this->assertCount(3, $resources);
-		$this->assertSame('billingAccounts', $resources[0]['collection']);
+		expect($resources)->toHaveCount(3);
+		expect($resources[0]['collection'])->toBe('billingAccounts');
 
 		$ssOut = ss_billing_stats();
-		$this->assertStringContainsString('accounts_active:1', $ssOut);
-		$this->assertStringContainsString('statements_finalized:1', $ssOut);
+		expect($ssOut)->toContain('accounts_active:1');
+		expect($ssOut)->toContain('statements_finalized:1');
 
 		// Clean up CI test rows.
 		db_execute_prepared('DELETE FROM plugin_billing_statement WHERE contract_id = ?', [$contractId]);
@@ -116,5 +114,4 @@ final class MariaDbIntegrationTest extends TestCase {
 		db_execute_prepared('DELETE FROM plugin_billing_circuit WHERE contract_id = ?', [$contractId]);
 		db_execute_prepared('DELETE FROM plugin_billing_contract WHERE id = ?', [$contractId]);
 		db_execute_prepared('DELETE FROM plugin_billing_account WHERE id = ?', [$acctId]);
-	}
-}
+	});

@@ -9,6 +9,7 @@
     "ext-openssl": "*"
   },
   "require-dev": {
+    "pestphp/pest": "^3.8",
     "phpstan/phpstan": "^2.1",
     "phpunit/phpunit": "^11.5"
   },
@@ -23,11 +24,14 @@
     }
   },
   "scripts": {
-    "test": "phpunit -c phpunit.xml",
-    "test:integration": "phpunit -c phpunit-integration.xml",
+    "test": "pest -c phpunit.xml",
+    "test:integration": "pest -c phpunit-integration.xml",
     "phpstan": "phpstan analyse -c phpstan.neon --memory-limit=1G --no-progress"
   },
   "config": {
+    "allow-plugins": {
+      "pestphp/pest-plugin": true
+    },
     "sort-packages": true
   }
 }

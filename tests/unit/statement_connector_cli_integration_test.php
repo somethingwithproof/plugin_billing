@@ -21,7 +21,6 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Billing\Tests\Unit;
 
-use PHPUnit\Framework\TestCase;
 use Somethingwithproof\Billing\Cli\CliRunner;
 use Somethingwithproof\Billing\Config\ConfigSchema;
 use Somethingwithproof\Billing\Connector\ConnectorPayloadBuilder;
@@ -40,14 +39,40 @@ use Somethingwithproof\Billing\Statement\StatementService;
 use Somethingwithproof\Billing\Ui\CsrfGuard;
 use Somethingwithproof\Billing\Ui\PagesRenderer;
 
-final class StatementConnectorCliIntegrationTest extends TestCase {
-	private BillingRepository $repo;
-	private StatementService $statements;
-	private int $periodStart = 1735689600;
-	private int $periodEnd   = 1735719600; // 100 buckets (500 min)
+function wm_test_statement_connector_cli_integration_test_assertSchemaClosedAndBounded(array $schema, string $path) {
+		$type = is_array($schema['type'] ?? null) ? ($schema['type'][0] ?? null) : ($schema['type'] ?? null);
 
-	protected function setUp(): void {
-		$this->repo       = new BillingRepository(PdoDbAdapter::createSqliteMemory());
+		if ($type === 'object') {
+			expect($schema)->toHaveKey('properties');
+			expect($schema['additionalProperties'] ?? null)->toBeFalse();
+			$props = is_array($schema['properties']) ? $schema['properties'] : (array) $schema['properties'];
+
+			foreach ((array) ($schema['required'] ?? []) as $req) {
+				expect($props)->toHaveKey((string) $req);
+			}
+
+			foreach ($props as $k => $prop) {
+				if (is_array($prop)) {
+					wm_test_statement_connector_cli_integration_test_assertSchemaClosedAndBounded($prop, $path . '.' . $k);
+				}
+			}
+		}
+
+		if ($type === 'array') {
+			expect($schema)->toHaveKey('items');
+			expect($schema)->toHaveKey('maxItems');
+			expect($schema['maxItems'])->toBeInt();
+
+			if (is_array($schema['items'])) {
+				wm_test_statement_connector_cli_integration_test_assertSchemaClosedAndBounded($schema['items'], $path . '[]');
+			}
+		}
+	}
+
+beforeEach(function () {
+		$this->periodStart = 1735689600;
+		$this->periodEnd   = 1735719600;
+		$this->repo        = new BillingRepository(PdoDbAdapter::createSqliteMemory());
 		$this->statements = new StatementService($this->repo);
 		billing_reset_runtime($this->repo);
 
@@ -83,26 +108,26 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 			$bps = $i >= 90 ? 800_000_000 : 400_000_000;
 			$ingestor->ingestDirectSample($circuitId, $this->periodStart + ($i * 300), $bps, 100_000_000);
 		}
-	}
+	});
 
-	public function testStatementFinalizationProofVerificationAndTamperDetection(): void {
+it('statement finalization proof verification and tamper detection', function () {
 		$stmt = $this->statements->finalize('TRANSIT-10G', $this->periodStart, $this->periodEnd, 'operator1');
 
-		$this->assertSame('STMT-TRANSIT-10G-202501', $stmt['statement_code']);
-		$this->assertSame(800_000_000, (int) $stmt['billable_units']);
+		expect($stmt['statement_code'])->toBe('STMT-TRANSIT-10G-202501');
+		expect((int) $stmt['billable_units'])->toBe(800_000_000);
 		// Commit 500 Mbps, billable 800 Mbps -> 300 Mbps overage @ 200 minor = 60,000 minor + 100,000 base = 160,000 minor ($1,600.00).
-		$this->assertSame(160000, (int) $stmt['total_amount_minor']);
-		$this->assertSame(64, strlen((string) $stmt['proof_sha256']));
+		expect((int) $stmt['total_amount_minor'])->toBe(160000);
+		expect(strlen((string) $stmt['proof_sha256']))->toBe(64);
 
 		$ok = $this->statements->verifyIntegrityByCode('STMT-TRANSIT-10G-202501');
-		$this->assertTrue($ok['valid']);
+		expect($ok['valid'])->toBeTrue();
 
 		// Tampering with even 1 minor unit must fail SHA-256 verification.
 		$tampered                       = $stmt;
 		$tampered['total_amount_minor'] = 159999;
 		$bad                            = $this->statements->verifyIntegrity($tampered);
-		$this->assertFalse($bad['valid']);
-		$this->assertStringContainsString('mismatch', $bad['reason']);
+		expect($bad['valid'])->toBeFalse();
+		expect($bad['reason'])->toContain('mismatch');
 
 		// Re-finalizing same contract & period must be refused.
 		try {
@@ -115,19 +140,19 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		// Tampering with finalized_by or omitting snapshot sections must fail proof verification.
 		$tamperedActor                 = $stmt;
 		$tamperedActor['finalized_by'] = 'other-actor';
-		$this->assertFalse($this->statements->verifyIntegrity($tamperedActor)['valid']);
+		expect($this->statements->verifyIntegrity($tamperedActor)['valid'])->toBeFalse();
 
 		$missingSections                  = $stmt;
 		$missingSections['snapshot_json'] = json_encode(['contract' => []]);
-		$this->assertFalse($this->statements->verifyIntegrity($missingSections)['valid']);
+		expect($this->statements->verifyIntegrity($missingSections)['valid'])->toBeFalse();
 
 		// Malformed float value inside dropped_peaks must fail verification instead of silently casting to int.
 		$decodedSnap                        = json_decode((string) $stmt['snapshot_json'], true);
-		$this->assertIsArray($decodedSnap);
+		expect($decodedSnap)->toBeArray();
 		$decodedSnap['dropped_peaks'][0]['value'] = ((int) $decodedSnap['dropped_peaks'][0]['value']) + 0.5;
 		$floatPeakStmt                      = $stmt;
 		$floatPeakStmt['snapshot_json']     = json_encode($decodedSnap);
-		$this->assertFalse($this->statements->verifyIntegrity($floatPeakStmt)['valid']);
+		expect($this->statements->verifyIntegrity($floatPeakStmt)['valid'])->toBeFalse();
 
 		// Multiple sub-day disjoint periods on the same UTC date get distinct exact-timestamp fallback statement codes.
 		$secondStart = $this->periodEnd;
@@ -136,46 +161,47 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		$thirdEnd    = $thirdStart + (10 * 300);
 		$stmt2       = $this->statements->finalize('TRANSIT-10G', $secondStart, $secondEnd, 'operator1');
 		$stmt3       = $this->statements->finalize('TRANSIT-10G', $thirdStart, $thirdEnd, 'operator1');
-		$this->assertNotSame($stmt['statement_code'], $stmt2['statement_code']);
-		$this->assertNotSame($stmt2['statement_code'], $stmt3['statement_code']);
-		$this->assertTrue($this->statements->verifyIntegrityByCode((string) $stmt2['statement_code'])['valid']);
-		$this->assertTrue($this->statements->verifyIntegrityByCode((string) $stmt3['statement_code'])['valid']);
+		expect($stmt2['statement_code'])->not->toBe($stmt['statement_code']);
+		expect($stmt3['statement_code'])->not->toBe($stmt2['statement_code']);
+		expect($this->statements->verifyIntegrityByCode((string) $stmt2['statement_code'])['valid'])->toBeTrue();
+		expect($this->statements->verifyIntegrityByCode((string) $stmt3['statement_code'])['valid'])->toBeTrue();
 
 		// Finalizing a future periodEnd must be refused.
-		$this->expectException(BillingException::class);
-		$this->statements->finalize('TRANSIT-10G', time() - 300, time() + 86400, 'operator1');
-	}
+		expect(function (): void {
+			$this->statements->finalize('TRANSIT-10G', time() - 300, time() + 86400, 'operator1');
+		})->toThrow(BillingException::class);
+	});
 
-	public function testAllSixErpAdaptersFocusExportCsvAndSignedWebhooks(): void {
+it('all six erp adapters focus export csv and signed webhooks', function () {
 		$stmt    = $this->statements->finalize('TRANSIT-10G', $this->periodStart, $this->periodEnd, 'cli');
 		$account = $this->repo->findAccountByCode('ISP-CUST-1');
-		$this->assertNotNull($account);
+		expect($account)->not->toBeNull();
 
 		$builder = new ConnectorPayloadBuilder();
 
 		foreach (ConnectorPayloadBuilder::CONNECTORS as $type) {
 			$payload = $builder->build($type, $account, $stmt);
-			$this->assertNotEmpty($payload, 'Empty payload for connector ' . $type);
+			expect($payload)->not->toBeEmpty();
 		}
 
 		$stripe = $builder->build('stripe', $account, $stmt);
-		$this->assertSame('usd', $stripe['currency']);
-		$this->assertCount(2, $stripe['invoice_items']);
+		expect($stripe['currency'])->toBe('usd');
+		expect($stripe['invoice_items'])->toHaveCount(2);
 
 		$focus = $builder->buildFocusExport($account, $stmt);
-		$this->assertCount(2, $focus);
-		$this->assertSame('1.0', $focus[0]['FocusVersion']);
-		$this->assertSame($stmt['proof_sha256'], $focus[0]['x_ProofSha256']);
-		$this->assertSame(300.0, $focus[1]['PricingQuantity']);
-		$this->assertSame(800.0, $focus[1]['ConsumedQuantity']);
+		expect($focus)->toHaveCount(2);
+		expect($focus[0]['FocusVersion'])->toBe('1.0');
+		expect($focus[0]['x_ProofSha256'])->toBe($stmt['proof_sha256']);
+		expect($focus[1]['PricingQuantity'])->toBe(300.0);
+		expect($focus[1]['ConsumedQuantity'])->toBe(800.0);
 
 		// Blank external_ref falls back to account_code; currency decimals & PHP_INT_MIN formatting; Kill Bill metric mapping.
 		$blankRefAcct = array_merge($account, ['external_ref' => '   ']);
 		$stripeFallback = $builder->build('stripe', $blankRefAcct, $stmt);
-		$this->assertSame('ISP-CUST-1', $stripeFallback['customer']);
-		$this->assertSame('1500', ConnectorPayloadBuilder::formatDecimalMajor(1500, 'JPY'));
-		$this->assertSame('1.500', ConnectorPayloadBuilder::formatDecimalMajor(1500, 'KWD'));
-		$this->assertSame('-92233720368547758.08', ConnectorPayloadBuilder::formatDecimalMajor(PHP_INT_MIN, 'USD'));
+		expect($stripeFallback['customer'])->toBe('ISP-CUST-1');
+		expect(ConnectorPayloadBuilder::formatDecimalMajor(1500, 'JPY'))->toBe('1500');
+		expect(ConnectorPayloadBuilder::formatDecimalMajor(1500, 'KWD'))->toBe('1.500');
+		expect(ConnectorPayloadBuilder::formatDecimalMajor(PHP_INT_MIN, 'USD'))->toBe('-92233720368547758.08');
 
 		$powerStmt = array_merge($stmt, [
 			'snapshot_json' => json_encode([
@@ -184,13 +210,13 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 			]),
 		]);
 		$kbPower = $builder->build('killbill', $account, $powerStmt);
-		$this->assertSame('kwh_micro', $kbPower['unitUsageRecords'][0]['unitType']);
+		expect($kbPower['unitUsageRecords'][0]['unitType'])->toBe('kwh_micro');
 
 		$csv = CsvStatementExporter::exportStatements([
 			array_merge($stmt, ['account_code' => $account['account_code'], 'account_name' => $account['name']]),
 		]);
-		$this->assertStringContainsString('STMT-TRANSIT-10G-202501', $csv);
-		$this->assertStringContainsString('1600.00', $csv);
+		expect($csv)->toContain('STMT-TRANSIT-10G-202501');
+		expect($csv)->toContain('1600.00');
 
 		// Signed HTTPS webhook delivery with injectable resolver and transport.
 		$guard      = new OutboundGuard(5, 8192, static fn (string $h): array => ['93.184.216.34']);
@@ -210,14 +236,14 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		$secret = 'whsec_test_signing_key_256bit';
 		$res    = $dispatcher->dispatchStatement($account, $stmt, $secret, $ts);
 
-		$this->assertTrue($res['ok']);
-		$this->assertSame(202, $res['http_status']);
-		$this->assertTrue(WebhookDispatcher::verifySignature($captured['body'], $secret, $res['signature'], $ts, 300, $ts + 10));
-		$this->assertFalse(WebhookDispatcher::verifySignature($captured['body'], $secret, $res['signature'], $ts, 300, $ts + 600));
-		$this->assertCount(1, $this->repo->listExportLogs());
-	}
+		expect($res['ok'])->toBeTrue();
+		expect($res['http_status'])->toBe(202);
+		expect(WebhookDispatcher::verifySignature($captured['body'], $secret, $res['signature'], $ts, 300, $ts + 10))->toBeTrue();
+		expect(WebhookDispatcher::verifySignature($captured['body'], $secret, $res['signature'], $ts, 300, $ts + 600))->toBeFalse();
+		expect($this->repo->listExportLogs())->toHaveCount(1);
+	});
 
-	public function testCliRunnerAllCommandsAndApplyConfirmPlanHash(): void {
+it('cli runner all commands and apply confirm plan hash', function () {
 		$current = Settings::fromRow([]);
 		$runner  = new CliRunner(
 			$this->repo,
@@ -235,72 +261,72 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		);
 
 		$health = $runner->run(['health', '--format=json']);
-		$this->assertSame(0, $health['exitCode']);
-		$this->assertStringContainsString('"accounts_active": 1', $health['stdout']);
+		expect($health['exitCode'])->toBe(0);
+		expect($health['stdout'])->toContain('"accounts_active": 1');
 
 		$rate = $runner->run(['rate', '--contract=TRANSIT-10G', '--start=' . $this->periodStart, '--end=' . $this->periodEnd]);
-		$this->assertSame(0, $rate['exitCode']);
-		$this->assertStringContainsString('"total_amount_minor": 160000', $rate['stdout']);
+		expect($rate['exitCode'])->toBe(0);
+		expect($rate['stdout'])->toContain('"total_amount_minor": 160000');
 
 		$fin = $runner->run(['finalize', '--contract=TRANSIT-10G', '--start=' . $this->periodStart, '--end=' . $this->periodEnd, '--actor=cli-test']);
-		$this->assertSame(0, $fin['exitCode']);
+		expect($fin['exitCode'])->toBe(0);
 
 		$ver = $runner->run(['verify', '--statement=STMT-TRANSIT-10G-202501', '--format=text']);
-		$this->assertSame(0, $ver['exitCode']);
-		$this->assertStringContainsString('valid: 1', $ver['stdout']);
+		expect($ver['exitCode'])->toBe(0);
+		expect($ver['stdout'])->toContain('valid: 1');
 
 		$fc = $runner->run(['forecast', '--contract=TRANSIT-10G', '--start=' . $this->periodStart, '--end=' . $this->periodEnd, '--as-of=' . $this->periodEnd]);
-		$this->assertSame(0, $fc['exitCode']);
-		$this->assertStringContainsString('"severity": "breached"', $fc['stdout']);
+		expect($fc['exitCode'])->toBe(0);
+		expect($fc['stdout'])->toContain('"severity": "breached"');
 
 		$expCsv   = $runner->run(['export-usage', '--statement=STMT-TRANSIT-10G-202501', '--format=csv']);
 		$expFocus = $runner->run(['export-usage', '--statement=STMT-TRANSIT-10G-202501', '--format=focus']);
-		$this->assertSame(0, $expCsv['exitCode']);
-		$this->assertSame(0, $expFocus['exitCode']);
-		$this->assertStringContainsString('FocusVersion', $expFocus['stdout']);
+		expect($expCsv['exitCode'])->toBe(0);
+		expect($expFocus['exitCode'])->toBe(0);
+		expect($expFocus['stdout'])->toContain('FocusVersion');
 
 		$expCfg = $runner->run(['export', '--format=json']);
-		$this->assertSame(0, $expCfg['exitCode']);
-		$this->assertStringContainsString('billing_default_percentile', $expCfg['stdout']);
+		expect($expCfg['exitCode'])->toBe(0);
+		expect($expCfg['stdout'])->toContain('billing_default_percentile');
 
 		// Validate -> Plan -> Apply with --confirm=<PLAN_HASH>.
 		$tmpFile = tempnam(sys_get_temp_dir(), 'billing_cfg_');
-		$this->assertIsString($tmpFile);
+		expect($tmpFile)->toBeString();
 		file_put_contents($tmpFile, json_encode(['billing_default_currency' => 'EUR', 'billing_outbound_timeout' => 15]));
 
 		try {
 			$val = $runner->run(['validate', '--file=' . $tmpFile]);
-			$this->assertSame(0, $val['exitCode']);
+			expect($val['exitCode'])->toBe(0);
 
 			$plan     = $runner->run(['plan', '--file=' . $tmpFile]);
 			$planData = json_decode($plan['stdout'], true);
-			$this->assertIsArray($planData);
+			expect($planData)->toBeArray();
 			$hash     = (string) $planData['plan_hash'];
 
 			$badApply = $runner->run(['apply', '--file=' . $tmpFile, '--confirm=wronghash']);
-			$this->assertSame(2, $badApply['exitCode']);
+			expect($badApply['exitCode'])->toBe(2);
 
 			$goodApply = $runner->run(['apply', '--file=' . $tmpFile, '--confirm=' . $hash]);
-			$this->assertSame(0, $goodApply['exitCode']);
-			$this->assertSame('EUR', $current->defaultCurrency);
-			$this->assertSame(15, $current->outboundTimeout);
+			expect($goodApply['exitCode'])->toBe(0);
+			expect($current->defaultCurrency)->toBe('EUR');
+			expect($current->outboundTimeout)->toBe(15);
 		} finally {
 			@unlink($tmpFile);
 		}
 
 		$help    = $runner->run(['help']);
 		$unknown = $runner->run(['nonexistent']);
-		$this->assertSame(0, $help['exitCode']);
-		$this->assertSame(2, $unknown['exitCode']);
-	}
+		expect($help['exitCode'])->toBe(0);
+		expect($unknown['exitCode'])->toBe(2);
+	});
 
-	public function testSetupHooksRealmsIntegrationsUiAndScriptServer(): void {
-		$this->assertTrue(billing_php_supported());
-		$this->assertTrue(billing_boot());
-		$this->assertSame('billing', plugin_billing_version()['name'] ?? '');
-		$this->assertCount(6, Schema::tables());
-		$this->assertCount(3, Pages::realms());
-		$this->assertNotEmpty(Settings::form());
+it('setup hooks realms integrations ui and script server', function () {
+		expect(billing_php_supported())->toBeTrue();
+		expect(billing_boot())->toBeTrue();
+		expect(plugin_billing_version()['name'] ?? '')->toBe('billing');
+		expect(Schema::tables())->toHaveCount(6);
+		expect(Pages::realms())->toHaveCount(3);
+		expect(Settings::form())->not->toBeEmpty();
 
 		// 3-tier realm inheritance: Admin > Operator > View.
 		global $user_auth_realm_filenames;
@@ -312,8 +338,8 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 		$_SESSION['sess_user_id']          = 1;
 		$GLOBALS['__billing_allowed_realms'] = [103];
 		$GLOBALS['__billing_current_page']   = 'billing_view.php';
-		$this->assertTrue(billing_page_allowed());
-		$this->assertSame(103, $user_auth_realm_filenames['billing_view.php']);
+		expect(billing_page_allowed())->toBeTrue();
+		expect($user_auth_realm_filenames['billing_view.php'])->toBe(103);
 
 		// Decoupled ecosystem hooks (CasC, Doctor, MCP Abilities, API Resources).
 		$cascReg = new class() {
@@ -324,28 +350,28 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 			}
 		};
 		billing_casc_register_providers($cascReg);
-		$this->assertCount(1, $cascReg->registered);
-		$this->assertSame('billing', $cascReg->registered[0]['slug']);
-		$this->assertIsArray(($cascReg->registered[0]['export'])([]));
-		$this->assertSame([], ($cascReg->registered[0]['validate'])(['billing_default_currency' => 'USD']));
+		expect($cascReg->registered)->toHaveCount(1);
+		expect($cascReg->registered[0]['slug'])->toBe('billing');
+		expect(($cascReg->registered[0]['export'])([]))->toBeArray();
+		expect(($cascReg->registered[0]['validate'])(['billing_default_currency' => 'USD']))->toBe([]);
 
 		$checks = billing_doctor_register_checks(['mode' => 'run', 'plugin' => 'billing']);
-		$this->assertCount(3, $checks);
+		expect($checks)->toHaveCount(3);
 
 		foreach ($checks as $check) {
-			$this->assertSame('billing', $check['plugin']);
-			$this->assertStringStartsWith('billing.', (string) $check['id']);
-			$this->assertSame('ok', $check['status']);
+			expect($check['plugin'])->toBe('billing');
+			expect((string) $check['id'])->toStartWith('billing.');
+			expect($check['status'])->toBe('ok');
 		}
 
 		$listChecks = billing_doctor_register_checks(['mode' => 'list', 'plugin' => 'billing']);
-		$this->assertCount(3, $listChecks);
-		$this->assertSame('info', $listChecks[0]['status']);
+		expect($listChecks)->toHaveCount(3);
+		expect($listChecks[0]['status'])->toBe('info');
 
 		$debug = billing_doctor_register_debug_info(['plugin' => 'billing']);
-		$this->assertCount(1, $debug);
-		$this->assertSame('billing.overview', $debug[0]['id']);
-		$this->assertSame('[REDACTED]', $debug[0]['fields']['secret_keyfile_value']['value']);
+		expect($debug)->toHaveCount(1);
+		expect($debug[0]['id'])->toBe('billing.overview');
+		expect($debug[0]['fields']['secret_keyfile_value']['value'])->toBe('[REDACTED]');
 
 		$mcpReg = new class() {
 			/** @var list<string> */
@@ -362,16 +388,16 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 			}
 		};
 		billing_abilities_register($mcpReg);
-		$this->assertSame('category:billing:Billing', $mcpReg->events[0] ?? null);
-		$this->assertSame('ability:billing-list-accounts', $mcpReg->events[1] ?? null);
-		$this->assertArrayHasKey('billing-list-accounts', $mcpReg->abilities);
-		$this->assertArrayHasKey('billing-get-forecast', $mcpReg->abilities);
-		$this->assertArrayHasKey('billing-verify-statement', $mcpReg->abilities);
-		$this->assertSame(1000, $mcpReg->abilities['billing-list-accounts']['output_schema']['properties']['accounts']['maxItems']);
+		expect($mcpReg->events[0] ?? null)->toBe('category:billing:Billing');
+		expect($mcpReg->events[1] ?? null)->toBe('ability:billing-list-accounts');
+		expect($mcpReg->abilities)->toHaveKey('billing-list-accounts');
+		expect($mcpReg->abilities)->toHaveKey('billing-get-forecast');
+		expect($mcpReg->abilities)->toHaveKey('billing-verify-statement');
+		expect($mcpReg->abilities['billing-list-accounts']['output_schema']['properties']['accounts']['maxItems'])->toBe(1000);
 
 		foreach ($mcpReg->abilities as $abilityId => $spec) {
-			$this->assertSchemaClosedAndBounded($spec['input_schema'], $abilityId . '.input_schema');
-			$this->assertSchemaClosedAndBounded($spec['output_schema'], $abilityId . '.output_schema');
+			wm_test_statement_connector_cli_integration_test_assertSchemaClosedAndBounded($spec['input_schema'], $abilityId . '.input_schema');
+			wm_test_statement_connector_cli_integration_test_assertSchemaClosedAndBounded($spec['output_schema'], $abilityId . '.output_schema');
 		}
 
 		// Duplicate category LogicException must not abort ability registration.
@@ -387,74 +413,36 @@ final class StatementConnectorCliIntegrationTest extends TestCase {
 			}
 		};
 		billing_abilities_register($dupMcpReg);
-		$this->assertCount(3, $dupMcpReg->abilities);
+		expect($dupMcpReg->abilities)->toHaveCount(3);
 
 		$acctList = ($mcpReg->abilities['billing-list-accounts']['execute'])(1, new \stdClass());
-		$this->assertCount(1, $acctList['accounts']);
+		expect($acctList['accounts'])->toHaveCount(1);
 
 		$resources = billing_api_register_resources([]);
-		$this->assertCount(3, $resources);
-		$this->assertSame('billingAccounts', $resources[0]['collection']);
-		$this->assertSame('billing_view.php', $resources[0]['realm_read']);
+		expect($resources)->toHaveCount(3);
+		expect($resources[0]['collection'])->toBe('billingAccounts');
+		expect($resources[0]['realm_read'])->toBe('billing_view.php');
 		$apiAccts = ($resources[0]['handlers']['list'])();
-		$this->assertArrayNotHasKey('secret_ciphertext', $apiAccts[0]);
+		expect($apiAccts[0])->not->toHaveKey('secret_ciphertext');
 
 		// Script server output contains all 8 required Cacti fields.
 		$statsOut = ss_billing_stats();
 		foreach (['accounts_active:', 'contracts_active:', 'circuits_total:', 'statements_finalized:', 'accounts_over_commit:', 'burst_warning_count:', 'exports_failed:', 'samples_24h:'] as $field) {
-			$this->assertStringContainsString($field, $statsOut);
+			expect($statsOut)->toContain($field);
 		}
 
 		// UI renderers and CSRF guard.
 		$session = [];
 		$field   = CsrfGuard::hiddenField($session);
 		$token   = CsrfGuard::token($session);
-		$this->assertTrue(CsrfGuard::verify($session, $token));
-		$this->assertFalse(CsrfGuard::verify($session, 'invalid'));
-		$this->assertStringContainsString('Active Accounts', PagesRenderer::renderViewDashboard([], $this->repo->operationalCounts()));
-		$this->assertStringContainsString('Finalized Statements', PagesRenderer::renderOperatorConsole($field, [], $this->repo->listContracts(), ['ok'], []));
-		$this->assertStringContainsString('Save Account', PagesRenderer::renderAdminConsole($field, Settings::fromRow([]), $this->repo->listAccounts(), $this->repo->listContracts(), [], []));
+		expect(CsrfGuard::verify($session, $token))->toBeTrue();
+		expect(CsrfGuard::verify($session, 'invalid'))->toBeFalse();
+		expect(PagesRenderer::renderViewDashboard([], $this->repo->operationalCounts()))->toContain('Active Accounts');
+		expect(PagesRenderer::renderOperatorConsole($field, [], $this->repo->listContracts(), ['ok'], []))->toContain('Finalized Statements');
+		expect(PagesRenderer::renderAdminConsole($field, Settings::fromRow([]), $this->repo->listAccounts(), $this->repo->listContracts(), [], []))->toContain('Save Account');
 
 		// ConfigSchema plan hash determinism.
 		$p1 = ConfigSchema::plan(Settings::fromRow([])->toConfigArray(), ['billing_default_currency' => 'GBP']);
 		$p2 = ConfigSchema::plan(Settings::fromRow([])->toConfigArray(), ['billing_default_currency' => 'GBP']);
-		$this->assertSame($p1['plan_hash'], $p2['plan_hash']);
-	}
-
-	/**
-	 * Recursively verify every JSON schema object is closed and every array declares items and maxItems.
-	 *
-	 * @param array<string, mixed> $schema Schema node.
-	 * @param string $path Context path for failure messages.
-	 * @return void
-	 */
-	private function assertSchemaClosedAndBounded(array $schema, string $path): void {
-		$type = is_array($schema['type'] ?? null) ? ($schema['type'][0] ?? null) : ($schema['type'] ?? null);
-
-		if ($type === 'object') {
-			$this->assertArrayHasKey('properties', $schema, $path . ' missing properties');
-			$this->assertFalse($schema['additionalProperties'] ?? null, $path . ' must set additionalProperties=false');
-			$props = is_array($schema['properties']) ? $schema['properties'] : (array) $schema['properties'];
-
-			foreach ((array) ($schema['required'] ?? []) as $req) {
-				$this->assertArrayHasKey((string) $req, $props, $path . ' required field missing from properties: ' . (string) $req);
-			}
-
-			foreach ($props as $k => $prop) {
-				if (is_array($prop)) {
-					$this->assertSchemaClosedAndBounded($prop, $path . '.' . $k);
-				}
-			}
-		}
-
-		if ($type === 'array') {
-			$this->assertArrayHasKey('items', $schema, $path . ' missing items');
-			$this->assertArrayHasKey('maxItems', $schema, $path . ' missing maxItems');
-			$this->assertIsInt($schema['maxItems'], $path . ' maxItems must be int');
-
-			if (is_array($schema['items'])) {
-				$this->assertSchemaClosedAndBounded($schema['items'], $path . '[]');
-			}
-		}
-	}
-}
+		expect($p2['plan_hash'])->toBe($p1['plan_hash']);
+	});

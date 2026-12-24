@@ -90,7 +90,7 @@ php plugins/billing/cli/billing.php apply --file=billing-config.json --confirm=<
 composer install
 
 # Run unit, security, PHPDoc AST, and zero-import tests
-vendor/bin/phpunit -c phpunit.xml
+composer test
 
 # Run PHPStan Level 9 against a Cacti 1.2.31 checkout
 CACTI_PATH=/path/to/cacti vendor/bin/phpstan analyse -c phpstan.neon --memory-limit=1G
